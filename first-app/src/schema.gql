@@ -13,6 +13,9 @@ input CatalogFilterInput {
 }
 
 type Query {
+  """جلب منتجات الكيان البائع الموثوق فقط مع عزل كامل للمستأجرين"""
+  getMyEntityProducts(filter: CatalogFilterInput): StorefrontProductsResponse!
+
   """جلب تفاصيل منتج معتمد بالمعرف الخاص به"""
   getProductDetails(id: ID!): StorefrontProduct!
 
@@ -21,6 +24,9 @@ type Query {
 
   """جلب المنتجات المعتمدة فقط مع دعم البحث والفلترة والترتيب والترقيم"""
   getStorefrontProducts(filter: CatalogFilterInput): StorefrontProductsResponse!
+
+  """جلب بيانات الحساب الموثوق من سياق JWT النشط"""
+  getViewer: Viewer!
 }
 
 type StorefrontBrand {
@@ -68,4 +74,11 @@ type StorefrontProductsResponse {
   page: Int!
   total: Int!
   totalPages: Int!
+}
+
+type Viewer {
+  email: String
+  id: ID!
+  role: String!
+  sellingEntityId: String
 }

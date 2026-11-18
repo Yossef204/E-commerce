@@ -1,3 +1,4 @@
+import { Transform } from 'class-transformer';
 import {
   IsNotEmpty,
   IsOptional,
@@ -5,23 +6,32 @@ import {
   MinLength,
   MaxLength,
 } from 'class-validator';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 export class CreateCategoryDto {
-  @IsString()
-  @IsNotEmpty()
-  @MinLength(2)
-  @MaxLength(100)
+  @ApiProperty({ description: 'Category name', example: 'Electronics' })
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString({ message: 'Category name must be a string' })
+  @IsNotEmpty({ message: 'Category name cannot be empty' })
+  @MinLength(2, { message: 'Category name must be at least 2 characters long' })
+  @MaxLength(100, { message: 'Category name cannot exceed 100 characters' })
   name: string;
 
-  @IsString()
+  @ApiPropertyOptional({ description: 'Category description', example: 'All kinds of electronic devices' })
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString({ message: 'Description must be a string' })
   @IsOptional()
   description?: string;
 
-  @IsString()
+  @ApiPropertyOptional({ description: 'Category image URL' })
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString({ message: 'Image must be a string' })
   @IsOptional()
   image?: string;
 
-  @IsString()
+  @ApiPropertyOptional({ description: 'Cloud folder ID' })
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString({ message: 'folderId must be a string' })
   @IsOptional()
   folderId?: string;
 }

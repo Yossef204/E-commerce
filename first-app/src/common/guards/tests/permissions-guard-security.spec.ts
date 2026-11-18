@@ -288,7 +288,7 @@ describe('PermissionsGuard & Super Admin Policy — Security Regression Suite', 
       mockUserModel.findById.mockReturnValue({
         lean: jest.fn().mockResolvedValue({
           _id: new Types.ObjectId(userId),
-          role: RolesEnum.SUPER_ADMIN,
+          role: 'super_admin',
           status: AccountStatusEnum.ACTIVE,
           permissions: [],
         }),
@@ -299,7 +299,7 @@ describe('PermissionsGuard & Super Admin Policy — Security Regression Suite', 
 
       const superAdminUser = {
         id: userId,
-        role: RolesEnum.SUPER_ADMIN,
+        role: 'super_admin',
         permissions: [],
       };
 

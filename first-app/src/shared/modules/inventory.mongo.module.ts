@@ -5,6 +5,11 @@ import {
   Inventory,
   InventorySchema,
 } from '../../models/inventory/inventory.schema';
+import { StockReservationRepo } from '../../models/inventory/stock-reservation.repository';
+import {
+  StockReservation,
+  StockReservationSchema,
+} from '../../models/inventory/stock-reservation.schema';
 
 @Module({
   imports: [
@@ -13,10 +18,14 @@ import {
         name: Inventory.name,
         schema: InventorySchema,
       },
+      {
+        name: StockReservation.name,
+        schema: StockReservationSchema,
+      },
     ]),
   ],
   controllers: [],
-  providers: [InventoryRepo],
-  exports: [InventoryRepo],
+  providers: [InventoryRepo, StockReservationRepo],
+  exports: [InventoryRepo, StockReservationRepo],
 })
 export class InventoryMongoModule {}

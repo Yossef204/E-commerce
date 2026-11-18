@@ -82,6 +82,19 @@ const CANONICAL_EQUIVALENCES: Record<string, string[]> = {
   [Permission.AUDIT_LOG_READ]: ['audit_logs.read', 'audit_log.read'],
   [Permission.COUPON_MANAGE_OWN]: ['coupons.manage_own'],
   [Permission.COUPON_MANAGE_GLOBAL]: ['coupons.manage_global'],
+  [Permission.FILE_UPLOAD]: ['file.upload', 'files.upload'],
+  [Permission.VERIFICATION_DOCUMENT_READ]: [
+    'verification_document.read',
+    'verification_documents.read',
+  ],
+  [Permission.VERIFICATION_DOCUMENT_UPLOAD]: [
+    'verification_document.upload',
+    'verification_documents.upload',
+  ],
+  [Permission.VERIFICATION_DOCUMENT_REVIEW]: [
+    'verification_document.review',
+    'verification_documents.review',
+  ],
 };
 
 // Actions permitted for merchant accounts before administrative verification
@@ -97,6 +110,8 @@ const PERMITTED_PRE_APPROVAL_PERMISSIONS = new Set<string>([
   Permission.ORDER_READ_OWN,
   Permission.REVIEW_READ,
   Permission.FILE_UPLOAD,
+  Permission.VERIFICATION_DOCUMENT_READ,
+  Permission.VERIFICATION_DOCUMENT_UPLOAD,
   'profile.read_own',
   'profile.update_own',
   'profile.read',
@@ -105,6 +120,9 @@ const PERMITTED_PRE_APPROVAL_PERMISSIONS = new Set<string>([
   'cart.manage',
   'orders.read_own',
   'orders.create',
+  'file.upload',
+  'verification_document.read',
+  'verification_document.upload',
 ]);
 
 @Injectable()
@@ -139,10 +157,12 @@ export class PermissionsGuard implements CanActivate {
     }
 
     // Extract request from HTTP or GraphQL context
-    let req = context.switchToHttp().getRequest();
-    if (!req) {
+    let req: any;
+    if (typeof context.getType === 'function' && context.getType<string>() === 'graphql') {
       const gqlContext = GqlExecutionContext.create(context);
       req = gqlContext.getContext()?.req;
+    } else {
+      req = context.switchToHttp().getRequest();
     }
 
     let user = req?.user;

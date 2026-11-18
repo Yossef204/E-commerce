@@ -29,6 +29,7 @@ import { Public } from '../../common/decorators/public.decorator';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { Auditable } from '../../common/decorators/auditable.decorator';
 import { AuditActionEnum } from '../../common/enums/audit-action.enum';
+import { ParseObjectIdPipe } from '../../common/pipes/parse-object-id.pipe';
 
 @ApiTags('Products')
 @ApiBearerAuth('JWT-auth')
@@ -46,9 +47,8 @@ export class ProductController {
   async createProduct(
     @Body() createProductDto: CreateProductDto,
     @Req() req: any,
-    @Body('ownerId') ownerId?: string,
   ) {
-    const userContext = req?.user || ownerId;
+    const userContext = req?.user;
     return this.productService.createProduct(userContext, createProductDto);
   }
 
@@ -92,7 +92,7 @@ export class ProductController {
   @ApiOperation({ summary: 'Update product approval status (Admin only)' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Product approval status updated' })
   async updateApprovalStatus(
-    @Param('id') id: string,
+    @Param('id', ParseObjectIdPipe) id: string,
     @Body() updateApprovalDto: UpdateProductApprovalDto,
   ) {
     return this.productService.updateApprovalStatus(id, updateApprovalDto);
@@ -105,7 +105,7 @@ export class ProductController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Approve product (Admin only)' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Product approved' })
-  async approveProduct(@Param('id') id: string) {
+  async approveProduct(@Param('id', ParseObjectIdPipe) id: string) {
     return this.productService.updateApprovalStatus(id, {
       approvalStatus: ProductApprovalStatusEnum.APPROVED,
     });
@@ -119,7 +119,7 @@ export class ProductController {
   @ApiOperation({ summary: 'Reject product (Admin only)' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Product rejected' })
   async rejectProduct(
-    @Param('id') id: string,
+    @Param('id', ParseObjectIdPipe) id: string,
     @Body('rejectionReason') rejectionReason?: string,
   ) {
     return this.productService.updateApprovalStatus(id, {
@@ -142,9 +142,8 @@ export class ProductController {
   async updateInventoryStock(
     @Body() updateInventoryDto: UpdateInventoryDto,
     @Req() req: any,
-    @Body('ownerId') ownerId?: string,
   ) {
-    const userContext = req?.user || req?.user?.sub || req?.user?.id || ownerId;
+    const userContext = req?.user;
     return this.productService.updateInventoryStock(
       userContext,
       updateInventoryDto,
@@ -178,7 +177,7 @@ export class ProductController {
   @ApiOperation({ summary: 'Get products belonging to selling entity' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Entity products returned' })
   async findEntityProducts(
-    @Param('sellingEntityId') sellingEntityId: string,
+    @Param('sellingEntityId', ParseObjectIdPipe) sellingEntityId: string,
     @Req() req?: any,
   ) {
     const user = req?.user;
@@ -201,7 +200,7 @@ export class ProductController {
   @ApiOperation({ summary: 'Update product (Owner vendor or Admin)' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Product updated' })
   async updateProduct(
-    @Param('id') id: string,
+    @Param('id', ParseObjectIdPipe) id: string,
     @Body() updateProductDto: UpdateProductDto,
     @Req() req: any,
   ) {
@@ -215,7 +214,7 @@ export class ProductController {
   @Delete(':id')
   @ApiOperation({ summary: 'Delete product (Owner vendor or Admin)' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Product deleted' })
-  async deleteProduct(@Param('id') id: string, @Req() req: any) {
+  async deleteProduct(@Param('id', ParseObjectIdPipe) id: string, @Req() req: any) {
     const userContext = req?.user;
     return this.productService.deleteProduct(id, userContext);
   }
@@ -224,7 +223,7 @@ export class ProductController {
   @Get(':id')
   @ApiOperation({ summary: 'Get product details by ID' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Product details' })
-  async findById(@Param('id') id: string) {
+  async findById(@Param('id', ParseObjectIdPipe) id: string) {
     return this.productService.findById(id);
   }
 }

@@ -11,6 +11,7 @@ export interface RegisterSellerPayload {
   businessType?: 'COMPANY' | 'INDEPENDENT_SELLER' | string;
   taxOrCommercialNumber: string;
   documentUrl?: string;
+  gender?: 'male' | 'female' | string;
 }
 
 export const authService = {

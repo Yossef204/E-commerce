@@ -6,6 +6,7 @@ import {
   LogOut,
   Home,
   CheckCircle2,
+  ShieldCheck,
 } from 'lucide-react';
 import { useAuthStore } from '../../store/useAuthStore';
 import apiClient from '../../api/client';
@@ -111,6 +112,14 @@ export const SellerPendingApprovalPage: React.FC = () => {
 
           {/* Actions */}
           <div className="space-y-3 pt-2">
+            <Link
+              to="/vendor/verification"
+              className="w-full py-3 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white font-bold rounded-xl shadow-md shadow-blue-500/20 transition-all flex items-center justify-center gap-2 text-sm"
+            >
+              <ShieldCheck className="w-4 h-4" />
+              <span>إدارة ورفع مستندات التوثيق الرسمية (KYC)</span>
+            </Link>
+
             <button
               onClick={checkStatus}
               disabled={isRefreshing}

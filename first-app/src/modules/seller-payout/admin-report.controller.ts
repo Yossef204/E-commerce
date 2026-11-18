@@ -24,6 +24,7 @@ import { AuthenticationGuard } from '../../common/guards/authentication.guard';
 import { permissions } from '../../common/decorators/permissions.decorator';
 import { Permission } from '../../common/enums/permission.enum';
 import { RolesEnum } from '../../common/enums/roles';
+import { ParseObjectIdPipe } from '../../common/pipes/parse-object-id.pipe';
 
 @ApiTags('Admin Finance')
 @ApiBearerAuth('JWT-auth')
@@ -48,7 +49,7 @@ export class AdminReportController {
   @ApiQuery({ name: 'format', required: false, description: 'json or csv' })
   @ApiResponse({ status: 200, description: 'Financial report generated' })
   async getVendorReport(
-    @Param('entityId') entityId: string,
+    @Param('entityId', ParseObjectIdPipe) entityId: string,
     @Res({ passthrough: true }) res: Response,
     @Req() req?: any,
     @Query('period') period?: string,

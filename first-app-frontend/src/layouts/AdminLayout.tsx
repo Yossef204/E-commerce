@@ -13,6 +13,7 @@ import {
   X,
   Store,
   Tag,
+  FileCheck,
 } from 'lucide-react';
 import { useAuthStore } from '../store/useAuthStore';
 import { NotificationBell } from '../components/NotificationBell';
@@ -30,6 +31,7 @@ export const AdminLayout: React.FC = () => {
   const navItems = [
     { to: '/admin', label: 'نظرة عامة والتحليلات', icon: LayoutDashboard, end: true },
     { to: '/admin/entities', label: 'اعتماد الكيانات والمتاجر', icon: Building2, end: false },
+    { to: '/admin/kyc-review', label: 'مراجعة وتدقيق المستندات (KYC)', icon: FileCheck, end: false },
     { to: '/admin/products', label: 'مراجعة الكتالوج والمنتجات', icon: PackageCheck, end: false },
     { to: '/admin/categories', label: 'إدارة الأقسام والتصنيفات', icon: Tag, end: false },
     { to: '/admin/finance', label: 'التسويات المالية والـ Escrow', icon: Landmark, end: false },

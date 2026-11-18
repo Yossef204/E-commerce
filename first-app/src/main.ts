@@ -2,11 +2,24 @@ import { Logger, ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { AppModule } from './app.module';
+import { MongooseExceptionFilter } from './common/filters/mongoose-exception.filter';
 
 async function bootstrap() {
   const logger = new Logger('Bootstrap');
   logger.log('Starting NestJS application...');
   const app = await NestFactory.create(AppModule);
+
+  // Apollo Server 4 Express integration requires req.body to be defined.
+  // Express body-parser skips GET requests leaving req.body undefined, causing Apollo to abort with HTTP 500.
+  // Scoped exclusively to /graphql GET requests to ensure Apollo landing page and queries resolve safely.
+  app.use('/graphql', (req: any, _res: any, next: any) => {
+    if (req.method === 'GET' && req.body === undefined) {
+      req.body = {};
+    }
+    next();
+  });
+
+  app.useGlobalFilters(new MongooseExceptionFilter());
 
   app.useGlobalPipes(
     new ValidationPipe({
@@ -59,7 +72,7 @@ async function bootstrap() {
   await app.listen(port);
   logger.log(`Server listening on port ${port}`);
   logger.log(`Swagger documentation ready at: http://localhost:${port}/api/docs`);
-  logger.log(`GraphQL Playground ready at: http://localhost:${port}/graphql`);
+  logger.log(`GraphQL endpoint & sandbox ready at: http://localhost:${port}/graphql`);
 }
 // eslint-disable-next-line @typescript-eslint/no-floating-promises
 bootstrap();

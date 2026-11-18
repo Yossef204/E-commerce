@@ -8,9 +8,15 @@ import {
   Customer,
   customerSchema,
 } from '../../models/customer/customer.schema';
+import {
+  CompanyAdmin,
+  companyAdminSchema,
+} from '../../models/company-admin/company-admin.schema';
 import { SellerRepo } from '../../models/seller/seller.repository';
 import { AdminRepo } from '../../models/admin/admin.repository';
 import { CustomerRepo } from '../../models/customer/customer.repository';
+import { CompanyAdminRepo } from '../../models/company-admin/company-admin.repository';
+import { RolesEnum } from '../../common/enums/roles';
 
 @Module({
   imports: [
@@ -19,15 +25,16 @@ import { CustomerRepo } from '../../models/customer/customer.repository';
         name: User.name,
         schema: userSchema,
         discriminators: [
-          { name: Admin.name, schema: adminSchema },
-          { name: Seller.name, schema: sellerSchema },
-          { name: Customer.name, schema: customerSchema },
+          { name: Customer.name, schema: customerSchema, value: RolesEnum.CUSTOMER },
+          { name: Seller.name, schema: sellerSchema, value: RolesEnum.SELLER },
+          { name: CompanyAdmin.name, schema: companyAdminSchema, value: RolesEnum.COMPANY_ADMIN },
+          { name: Admin.name, schema: adminSchema, value: RolesEnum.ADMIN },
         ],
       },
     ]),
   ],
   controllers: [],
-  providers: [UserRepo, SellerRepo, AdminRepo, CustomerRepo],
-  exports: [UserRepo, SellerRepo, AdminRepo, CustomerRepo],
+  providers: [UserRepo, SellerRepo, AdminRepo, CustomerRepo, CompanyAdminRepo],
+  exports: [UserRepo, SellerRepo, AdminRepo, CustomerRepo, CompanyAdminRepo],
 })
 export class UserMongoModule {}

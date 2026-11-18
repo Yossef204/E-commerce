@@ -18,6 +18,7 @@ import {
   Menu,
   X,
   RotateCcw,
+  ShieldCheck,
 } from 'lucide-react';
 import { useAuthStore } from '../store/useAuthStore';
 import vendorApi from '../api/vendorApi';
@@ -78,6 +79,7 @@ export const VendorLayout: React.FC = () => {
     { to: '/vendor/orders', label: 'الطلبات الواردة', icon: ShoppingBag, end: false },
     { to: '/vendor/returns', label: 'طلبات المرتجعات', icon: RotateCcw, end: false },
     { to: '/vendor/payouts', label: 'المحفظة والمستحقات', icon: Wallet, end: false },
+    { to: '/vendor/verification', label: 'توثيق الحساب (KYC)', icon: ShieldCheck, end: false },
   ];
 
   if (loading) {

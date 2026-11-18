@@ -74,15 +74,34 @@ export class NotificationService {
   }
 
   @OnEvent('payment.received', { async: true })
-  public async handlePaymentReceived(event: PaymentReceivedEvent) {
+  public async handlePaymentReceived(event: PaymentReceivedEvent & { eventId?: string }) {
     try {
+      // Idempotent consumer: Deduplicate using stable paymentId or eventId
+      if (event.paymentId) {
+        const existing = await this.notificationRepo.getOne({
+          type: NotificationTypeEnum.PAYMENT_RECEIVED,
+          'metadata.paymentId': event.paymentId,
+        });
+
+        if (existing) {
+          this.logger.log(
+            `[IDEMPOTENT CONSUMER] Notification already dispatched for payment ${event.paymentId}. Skipping duplicate event.`,
+          );
+          return;
+        }
+      }
+
       await this.sendNotification(
         event.customerId,
         'Payment Confirmed',
         `Payment of $${event.amount} received for order #${event.mainOrderId}.`,
         NotificationTypeEnum.PAYMENT_RECEIVED,
         NotificationChannelEnum.IN_APP,
-        { paymentId: event.paymentId, mainOrderId: event.mainOrderId },
+        {
+          paymentId: event.paymentId,
+          mainOrderId: event.mainOrderId,
+          eventId: event.eventId,
+        },
       );
     } catch (err) {
       this.logger.error(

@@ -1,4 +1,5 @@
 import {
+  BadGatewayException,
   BadRequestException,
   ConflictException,
   ForbiddenException,
@@ -7,6 +8,7 @@ import {
   Logger,
   NotFoundException,
   Optional,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { Connection, Types } from 'mongoose';
 import { InjectConnection } from '@nestjs/mongoose';
@@ -29,6 +31,12 @@ import { UserRepo } from '../../models/user/user.repository';
 import { EscrowRepo } from '../../models/escrow/escrow.repository';
 import { LedgerRepo } from '../../models/ledger/ledger.repository';
 import { PaymentRepo } from '../../models/payment/payment.repository';
+import { PaymentAttemptRepo } from '../../models/payment/payment-attempt.repository';
+import { PaymentAttemptStatusEnum } from '../../models/payment/payment-attempt.schema';
+import { PaymentOutboxRepo } from '../../models/payment/payment-outbox.repository';
+import { OutboxStatusEnum } from '../../models/payment/payment-outbox.schema';
+import { StockReservationRepo } from '../../models/inventory/stock-reservation.repository';
+import { StockReservationStatusEnum } from '../../models/inventory/stock-reservation.schema';
 import { OrderFactory, ResolvedCartItem } from './factory/order.factory';
 import { CheckoutDto } from './dto/checkout.dto';
 import { UpdateEntityOrderStatusDto } from './dto/update-entity-order-status.dto';
@@ -62,6 +70,8 @@ import { NotificationChannelEnum } from '../../common/enums/notification-channel
 import { PaymentContext } from '../../shared/payment/context/payment.context';
 import { runSafeTransaction } from '../../common/utils/transaction.util';
 import { MailService } from '../../shared/mailer/mail.service';
+import * as crypto from 'crypto';
+import { REDIS_CLIENT } from '../../shared/cache/custom-cache.module';
 
 @Injectable()
 export class OrderService {
@@ -83,11 +93,558 @@ export class OrderService {
     private readonly eventEmitter: EventEmitter2,
     private readonly couponService: CouponService,
     private readonly notificationService: NotificationService,
+    private readonly paymentAttemptRepo: PaymentAttemptRepo,
+    private readonly stockReservationRepo: StockReservationRepo,
     @Optional() @Inject(CACHE_SERVICE) private readonly cacheService?: ICacheService,
     @Optional() @Inject(CACHE_MANAGER) private readonly cacheManagerInstance?: Cache,
     @Optional() @Inject(MAILER_SERVICE) private readonly mailerService?: IMailerService,
     @Optional() private readonly mailServiceInstance?: MailService,
+    @Optional() private readonly paymentOutboxRepo?: PaymentOutboxRepo,
+    @Optional() @Inject(REDIS_CLIENT) private readonly redisClient?: any,
   ) {}
+
+  /**
+   * Safe lock acquisition for COD OTP verification.
+   * Acquires lock:otp:{orderId} with a random token (NX PX).
+   * Fails closed if Redis is unavailable.
+   */
+  public async acquireOtpLock(
+    orderIdStr: string,
+    token: string,
+    ttlMs: number = 10000,
+  ): Promise<boolean> {
+    const lockKey = `lock:otp:${orderIdStr}`;
+    if (!this.redisClient) {
+      if (process.env.NODE_ENV === 'test') {
+        return true;
+      }
+      throw new ServiceUnavailableException('Distributed lock service (Redis) is unavailable');
+    }
+
+    try {
+      if (!this.redisClient.isOpen && typeof this.redisClient.connect === 'function') {
+        await this.redisClient.connect();
+      }
+      const result = await this.redisClient.set(lockKey, token, {
+        NX: true,
+        PX: ttlMs,
+      });
+      return result === 'OK';
+    } catch (err: any) {
+      this.logger.error(
+        `Redis lock acquisition failure for ${lockKey}: ${err.message}`,
+      );
+      throw new ServiceUnavailableException(
+        'Distributed lock service (Redis) error during lock acquisition',
+      );
+    }
+  }
+
+  /**
+   * Safe lock release: Only deletes the lock if the stored token matches.
+   * Uses atomic Lua script on Redis. Prevents releasing an expired/reacquired lock.
+   */
+  public async releaseOtpLock(
+    orderIdStr: string,
+    token: string,
+  ): Promise<boolean> {
+    if (!token) return false;
+    const lockKey = `lock:otp:${orderIdStr}`;
+
+    if (!this.redisClient) {
+      return true;
+    }
+
+    const LUA_SAFE_RELEASE = `
+      if redis.call("get", KEYS[1]) == ARGV[1] then
+        return redis.call("del", KEYS[1])
+      else
+        return 0
+      end
+    `;
+    try {
+      if (!this.redisClient.isOpen && typeof this.redisClient.connect === 'function') {
+        await this.redisClient.connect();
+      }
+      const res = await this.redisClient.eval(LUA_SAFE_RELEASE, {
+        keys: [lockKey],
+        arguments: [token],
+      });
+      return Number(res) === 1;
+    } catch (err: any) {
+      this.logger.error(
+        `Redis lock release error for ${lockKey}: ${err.message}`,
+      );
+      return false;
+    }
+  }
+
+  /**
+   * Concurrency-safe atomic OTP evaluation & attempt tracking via Redis Lua script.
+   * Returns:
+   *   status: 1 (Match), 0 (Mismatch), -1 (Expired/Missing), -2 (Max attempts exceeded)
+   *   attempts: current attempt count
+   */
+  public async evaluateOtpAttempt(
+    orderIdStr: string,
+    submittedOtp: string,
+    maxAttempts: number = 5,
+    ttlSeconds: number = 300,
+  ): Promise<{ status: number; attempts: number }> {
+    const otpKey = `cod_otp:orderId:${orderIdStr}`;
+
+    if (this.redisClient && (this.redisClient.isOpen || typeof this.redisClient.connect === 'function')) {
+      const LUA_EVAL_OTP = `
+        local pttl = redis.call('pttl', KEYS[1])
+        if pttl <= 0 then
+          return { -1, 0 }
+        end
+        local raw = redis.call('get', KEYS[1])
+        if not raw then
+          return { -1, 0 }
+        end
+        local data = cjson.decode(raw)
+        local currentAttempts = tonumber(data.attempts or 0)
+        if currentAttempts >= tonumber(ARGV[2]) then
+          return { -2, currentAttempts }
+        end
+        local newAttempts = currentAttempts + 1
+        data.attempts = newAttempts
+        redis.call('set', KEYS[1], cjson.encode(data), 'PX', pttl)
+        if tostring(data.otp) == tostring(ARGV[1]) then
+          return { 1, newAttempts }
+        else
+          return { 0, newAttempts }
+        end
+      `;
+
+      try {
+        if (!this.redisClient.isOpen && typeof this.redisClient.connect === 'function') {
+          await this.redisClient.connect();
+        }
+        const result: any = await this.redisClient.eval(LUA_EVAL_OTP, {
+          keys: [otpKey],
+          arguments: [
+            submittedOtp.trim(),
+            String(maxAttempts),
+            String(ttlSeconds),
+          ],
+        });
+
+        if (Array.isArray(result)) {
+          return { status: Number(result[0]), attempts: Number(result[1]) };
+        }
+        throw new Error('Invalid Redis response format from OTP Lua evaluation');
+      } catch (err: any) {
+        this.logger.error(
+          `Redis Lua OTP evaluation failed: ${err.message}`,
+        );
+        throw new ServiceUnavailableException(
+          'Distributed cache service (Redis) error during OTP evaluation',
+        );
+      }
+    }
+
+    // Fail closed in production if Redis is missing. In test mode without Redis required, allow cacheManager fallback.
+    if (process.env.NODE_ENV === 'test' && !process.env.REQUIRE_REDIS_FOR_TESTS) {
+      const rawData = await this.cacheManager.get(otpKey);
+      if (!rawData) {
+        return { status: -1, attempts: 0 };
+      }
+      const data = typeof rawData === 'string' ? JSON.parse(rawData) : rawData;
+      const currentAttempts = Number(data.attempts || 0);
+      if (currentAttempts >= maxAttempts) {
+        return { status: -2, attempts: currentAttempts };
+      }
+      let remainingMs = ttlSeconds * 1000;
+      if (data.issuedAt) {
+        const elapsed = Date.now() - Number(data.issuedAt);
+        remainingMs = Math.round(ttlSeconds * 1000 - elapsed);
+        if (remainingMs <= 0) {
+          return { status: -1, attempts: 0 };
+        }
+      }
+      const newAttempts = currentAttempts + 1;
+      data.attempts = newAttempts;
+      await this.cacheManager.set(otpKey, JSON.stringify(data), remainingMs);
+
+      if (String(data.otp).trim() === submittedOtp.trim()) {
+        return { status: 1, attempts: newAttempts };
+      }
+      return { status: 0, attempts: newAttempts };
+    }
+
+    throw new ServiceUnavailableException(
+      'Distributed cache service (Redis) is unavailable for OTP evaluation',
+    );
+  }
+
+  /**
+   * Persists COD OTP strictly with Redis.
+   * Fails closed if Redis is unavailable or disconnected.
+   */
+  public async storeCodOtpStrict(
+    orderIdStr: string,
+    otpData: {
+      otp: string;
+      attempts: number;
+      customerId: string;
+      orderId: string;
+      issuedAt: number;
+    },
+    ttlSeconds: number = 300,
+  ): Promise<void> {
+    const otpKey = `cod_otp:orderId:${orderIdStr}`;
+    const resendLockKey = `cod_otp_resend_lock:${orderIdStr}`;
+    const serialized = JSON.stringify(otpData);
+
+    if (this.redisClient && (this.redisClient.isOpen || typeof this.redisClient.connect === 'function')) {
+      try {
+        if (!this.redisClient.isOpen && typeof this.redisClient.connect === 'function') {
+          await this.redisClient.connect();
+        }
+        await this.redisClient.set(otpKey, serialized, { EX: ttlSeconds });
+        await this.redisClient.set(resendLockKey, 'locked', { EX: 60 });
+        return;
+      } catch (err: any) {
+        this.logger.error(`Failed to store COD OTP in Redis: ${err.message}`);
+        throw new ServiceUnavailableException(
+          'Distributed cache service (Redis) failed while persisting COD OTP',
+        );
+      }
+    }
+
+    if (process.env.NODE_ENV === 'test' && !process.env.REQUIRE_REDIS_FOR_TESTS) {
+      await this.cacheManager.set(otpKey, serialized, ttlSeconds * 1000);
+      await this.cacheManager.set(resendLockKey, 'locked', 60 * 1000);
+      return;
+    }
+
+    throw new ServiceUnavailableException(
+      'Distributed cache service (Redis) is unavailable for storing COD OTP',
+    );
+  }
+
+  /**
+   * Transactionally cancels order and releases stock reservations if COD OTP persistence fails after checkout.
+   * Atomic, ownership-aware, and fails closed with durable outbox recovery.
+   */
+  private async compensateFailedCodIssuance(
+    mainOrder: any,
+    entityOrders: any[],
+  ): Promise<void> {
+    const orderIdStr = mainOrder._id.toString();
+    try {
+      await runSafeTransaction(
+        this.connection,
+        async (session) => {
+          const passOptions = session ? [{ session }] : [];
+
+          // 1. Verify and conditionally transition MainOrder to CANCELLED
+          const cancelledMain = await this.mainOrderRepo.updateOne(
+            {
+              _id: mainOrder._id,
+              status: MainOrderStatusEnum.PENDING_COD_VERIFICATION,
+            },
+            { status: MainOrderStatusEnum.CANCELLED },
+            ...passOptions,
+          );
+
+          if (!cancelledMain) {
+            throw new ConflictException(
+              `[Compensation] Failed to conditionally cancel MainOrder ${orderIdStr}: status is not PENDING_COD_VERIFICATION or order not found`,
+            );
+          }
+
+          // 2. Fetch and strictly validate active stock reservations
+          const reservations =
+            await this.stockReservationRepo.findActiveByOrderId(
+              mainOrder._id,
+              ...passOptions,
+            );
+
+          // Build expected item map from entity orders
+          const expectedItemMap = new Map<string, number>();
+          for (const eo of entityOrders) {
+            for (const item of eo.items || []) {
+              const sku = (item.sku || '').trim();
+              expectedItemMap.set(sku, (expectedItemMap.get(sku) || 0) + Number(item.quantity || 0));
+            }
+          }
+
+          if (reservations.length === 0 && expectedItemMap.size > 0) {
+            throw new ConflictException(
+              `[Compensation] Missing active stock reservations for order ${orderIdStr}`,
+            );
+          }
+
+          const reservedItemMap = new Map<string, number>();
+          for (const res of reservations) {
+            const sku = res.sku.trim();
+            reservedItemMap.set(sku, (reservedItemMap.get(sku) || 0) + Number(res.quantity || 0));
+          }
+
+          if (reservedItemMap.size !== expectedItemMap.size) {
+            throw new ConflictException(
+              `[Compensation] SKU count mismatch for order ${orderIdStr}: expected ${expectedItemMap.size}, found ${reservedItemMap.size}`,
+            );
+          }
+
+          for (const [sku, expectedQty] of expectedItemMap.entries()) {
+            const reservedQty = reservedItemMap.get(sku);
+            if (reservedQty !== expectedQty) {
+              throw new ConflictException(
+                `[Compensation] Quantity mismatch for SKU ${sku}: expected ${expectedQty}, reserved ${reservedQty}`,
+              );
+            }
+          }
+
+          // 3. Atomically release each reservation and corresponding inventory
+          for (const res of reservations) {
+            const relRes = await this.stockReservationRepo.releaseReservationAtomic(
+              mainOrder._id,
+              res.sku,
+              ...passOptions,
+            );
+            if (!relRes) {
+              throw new ConflictException(
+                `[Compensation] Failed to release reservation for SKU ${res.sku}`,
+              );
+            }
+
+            const relStock = await this.inventoryRepo.releaseStockAtomic(
+              res.sku,
+              res.quantity,
+              ...passOptions,
+            );
+            if (!relStock) {
+              throw new ConflictException(
+                `[Compensation] Failed to release inventory stock for SKU ${res.sku}`,
+              );
+            }
+          }
+
+          // 4. Transition each EntityOrder
+          for (const eo of entityOrders) {
+            await this.entityOrderRepo.updateOne(
+              { _id: eo._id },
+              {
+                status: EntityOrderStatusEnum.CANCELLED,
+                $push: {
+                  statusHistory: {
+                    status: EntityOrderStatusEnum.CANCELLED,
+                    updatedAt: new Date(),
+                    note: 'Order cancelled due to COD OTP persistence failure during checkout',
+                  },
+                },
+              },
+              ...passOptions,
+            );
+          }
+        },
+        this.logger,
+      );
+    } catch (compErr: any) {
+      this.logger.error(
+        `Critical: Failed to compensate COD issuance failure for order ${orderIdStr}: ${compErr.message}`,
+      );
+
+      // Persist durable recovery record in PaymentOutbox so operator/worker can reconcile
+      try {
+        if (this.paymentOutboxRepo) {
+          await this.paymentOutboxRepo.create({
+            eventId: crypto.randomUUID(),
+            eventType: 'order.cod_compensation_failed',
+            aggregateId: orderIdStr,
+            payload: {
+              orderId: orderIdStr,
+              orderNumber: mainOrder.orderNumber,
+              customerId: mainOrder.customerId?.toString(),
+              error: compErr.message,
+              failedAt: new Date().toISOString(),
+            },
+            status: OutboxStatusEnum.PENDING,
+            retryCount: 0,
+            lastError: compErr.message,
+          });
+        }
+      } catch (outboxErr: any) {
+        this.logger.error(
+          `Failed to persist compensation outbox recovery record for order ${orderIdStr}: ${outboxErr.message}`,
+        );
+      }
+
+      throw compErr;
+    }
+  }
+
+  /**
+   * Consume OTP data upon successful verification or final cancellation.
+   * If expectedOtp is provided, performs an atomic compare-and-delete to protect newer OTPs.
+   */
+  public async consumeOtp(orderIdStr: string, expectedOtp?: string): Promise<void> {
+    const otpKey = `cod_otp:orderId:${orderIdStr}`;
+    const resendLockKey = `cod_otp_resend_lock:${orderIdStr}`;
+    await this.cacheManager.del(otpKey);
+    await this.cacheManager.del(resendLockKey);
+    if (this.redisClient && (this.redisClient.isOpen || typeof this.redisClient.connect === 'function')) {
+      try {
+        if (!this.redisClient.isOpen && typeof this.redisClient.connect === 'function') {
+          await this.redisClient.connect();
+        }
+        if (expectedOtp) {
+          const LUA_SAFE_CONSUME = `
+            local raw = redis.call('get', KEYS[1])
+            if raw then
+              local data = cjson.decode(raw)
+              if tostring(data.otp) == tostring(ARGV[1]) then
+                redis.call('del', KEYS[1])
+                redis.call('del', KEYS[2])
+                return 1
+              end
+            end
+            return 0
+          `;
+          await this.redisClient.eval(LUA_SAFE_CONSUME, {
+            keys: [otpKey, resendLockKey],
+            arguments: [expectedOtp.trim()],
+          });
+        } else {
+          await this.redisClient.del(otpKey);
+          await this.redisClient.del(resendLockKey);
+        }
+      } catch (_) {}
+    }
+  }
+
+  /**
+   * Atomically cancels order and releases stock reservations when max OTP attempts are exceeded.
+   */
+  private async cancelOrderDueToMaxOtpAttempts(mainOrder: any): Promise<void> {
+    const orderIdStr = mainOrder._id.toString();
+
+    await runSafeTransaction(
+      this.connection,
+      async (session) => {
+        const passOptions = session ? [{ session }] : [];
+
+        // Assert and atomically transition MainOrder status to CANCELLED only if still PENDING_COD_VERIFICATION
+        const cancelledMain = await this.mainOrderRepo.updateOne(
+          {
+            _id: mainOrder._id,
+            status: MainOrderStatusEnum.PENDING_COD_VERIFICATION,
+          },
+          { status: MainOrderStatusEnum.CANCELLED },
+          ...passOptions,
+        );
+
+        if (!cancelledMain) {
+          throw new ConflictException(
+            `Failed to cancel main order ${orderIdStr}: status is not PENDING_COD_VERIFICATION or order not found`,
+          );
+        }
+
+        const entityOrders = await this.entityOrderRepo.getAll(
+          { mainOrderId: mainOrder._id },
+          undefined,
+          ...passOptions,
+        );
+
+        // Strict stock reservation release - fail closed, NO fallback to inventoryRepo alone
+        if (!this.stockReservationRepo || !this.inventoryRepo) {
+          throw new ConflictException(
+            `Stock reservation and inventory repositories are required to cancel order ${orderIdStr}`,
+          );
+        }
+
+        const reservations =
+          await this.stockReservationRepo.findActiveByOrderId(
+            mainOrder._id,
+            ...passOptions,
+          );
+
+        // Build expected item map from entity orders
+        const expectedItemMap = new Map<string, number>();
+        for (const eo of entityOrders) {
+          for (const item of eo.items || []) {
+            const sku = (item.sku || '').trim();
+            expectedItemMap.set(sku, (expectedItemMap.get(sku) || 0) + Number(item.quantity || 0));
+          }
+        }
+
+        if (reservations.length === 0 && expectedItemMap.size > 0) {
+          throw new ConflictException(
+            `Cannot cancel order: no active stock reservations found for order ${orderIdStr}`,
+          );
+        }
+
+        const reservedItemMap = new Map<string, number>();
+        for (const res of reservations) {
+          const sku = res.sku.trim();
+          reservedItemMap.set(sku, (reservedItemMap.get(sku) || 0) + Number(res.quantity || 0));
+        }
+
+        if (reservedItemMap.size !== expectedItemMap.size) {
+          throw new ConflictException(
+            `Stock reservation SKU count mismatch for order ${orderIdStr}: expected ${expectedItemMap.size}, found ${reservedItemMap.size}`,
+          );
+        }
+
+        for (const [sku, expectedQty] of expectedItemMap.entries()) {
+          const reservedQty = reservedItemMap.get(sku);
+          if (reservedQty !== expectedQty) {
+            throw new ConflictException(
+              `Stock reservation quantity mismatch for SKU ${sku}: expected ${expectedQty}, reserved ${reservedQty}`,
+            );
+          }
+        }
+
+        for (const res of reservations) {
+          const rel = await this.stockReservationRepo.releaseReservationAtomic(
+            mainOrder._id,
+            res.sku,
+            ...passOptions,
+          );
+          if (!rel) {
+            throw new ConflictException(
+              `Failed to release reservation for SKU ${res.sku}`,
+            );
+          }
+          const relStock = await this.inventoryRepo.releaseStockAtomic(
+            res.sku,
+            res.quantity,
+            ...passOptions,
+          );
+          if (!relStock) {
+            throw new ConflictException(
+              `Failed to release stock for SKU ${res.sku}`,
+            );
+          }
+        }
+
+        for (const eo of entityOrders) {
+          await this.entityOrderRepo.updateOne(
+            { _id: eo._id },
+            {
+              status: EntityOrderStatusEnum.CANCELLED,
+              $push: {
+                statusHistory: {
+                  status: EntityOrderStatusEnum.CANCELLED,
+                  updatedAt: new Date(),
+                  note: 'تم إلغاء الطلب آلياً لاستنفاذ محاولات إدخال رمز التحقق OTP (5 محاولات)',
+                },
+              },
+            },
+            ...passOptions,
+          );
+        }
+      },
+      this.logger,
+    );
+
+    // Consume OTP only AFTER transaction commits successfully
+    await this.consumeOtp(orderIdStr);
+  }
 
   private get cacheManager(): any {
     if (this.cacheService) {
@@ -174,8 +731,14 @@ export class OrderService {
     }
     const customerId = new Types.ObjectId(customerIdStr);
 
+    const rawIdempotencyKey = (checkoutDto.idempotencyKey || '').trim();
+    if (!rawIdempotencyKey) {
+      throw new BadRequestException('idempotencyKey is required');
+    }
+
     const existingOrder = await this.mainOrderRepo.getOne({
-      idempotencyKey: checkoutDto.idempotencyKey,
+      customerId,
+      idempotencyKey: rawIdempotencyKey,
     });
     if (existingOrder) {
       const entityOrders = await this.entityOrderRepo.getAll({
@@ -190,249 +753,140 @@ export class OrderService {
       };
     }
 
-    if (!checkoutDto.items || checkoutDto.items.length === 0) {
+    if (!checkoutDto.items || !Array.isArray(checkoutDto.items) || checkoutDto.items.length === 0) {
       throw new BadRequestException('Checkout items cannot be empty');
     }
 
-    const resolvedItems: ResolvedCartItem[] = [];
+    // 1. Cart Items Aggregation & Normalization by trimmed SKU (eliminates duplicate key collisions)
+    const aggregatedItemsMap = new Map<string, { quantity: number; productId?: any }>();
     for (const itemDto of checkoutDto.items) {
-      const sku = itemDto.sku.trim();
-      let inventory = await this.inventoryRepo.getOne({ sku });
+      const sku = (itemDto?.sku || '').trim();
+      if (!sku) {
+        throw new BadRequestException('SKU must be provided');
+      }
+      const quantity = itemDto.quantity;
+      if (!Number.isSafeInteger(quantity) || quantity <= 0) {
+        throw new BadRequestException(`Quantity for SKU "${sku}" must be a positive integer`);
+      }
 
-      let product: any = null;
-
-      if (!inventory) {
-        this.logger.log(
-          `[Auto-Provision] Inventory record for SKU "${sku}" not found. Searching Product collection...`,
-        );
-
-        // 1. Query by variant SKU
-        product = await this.productRepo.getOne({
-          'variants.sku': sku,
+      const existing = aggregatedItemsMap.get(sku);
+      if (existing) {
+        if (itemDto.productId && existing.productId && itemDto.productId.toString() !== existing.productId.toString()) {
+          throw new BadRequestException(`Duplicate SKU "${sku}" has conflicting product IDs`);
+        }
+        const totalQuantity = existing.quantity + quantity;
+        if (!Number.isSafeInteger(totalQuantity) || totalQuantity <= 0) {
+          throw new BadRequestException(`Aggregated quantity for SKU "${sku}" exceeds safe integer limits`);
+        }
+        existing.quantity = totalQuantity;
+      } else {
+        aggregatedItemsMap.set(sku, {
+          quantity,
+          productId: itemDto.productId,
         });
+      }
+    }
 
-        // 2. Query by explicit productId if provided
-        if (
-          !product &&
-          (itemDto as any).productId &&
-          Types.ObjectId.isValid((itemDto as any).productId)
-        ) {
-          product = await this.productRepo.getOne({
-            _id: new Types.ObjectId((itemDto as any).productId),
-          });
-        }
+    const aggregatedItems = Array.from(aggregatedItemsMap.entries()).map(([sku, data]) => ({
+      sku,
+      quantity: data.quantity,
+      productId: data.productId,
+    }));
 
-        // 3. Query by SKU pattern if SKU matches SKU-<hexSuffix>
-        if (!product) {
-          const hexMatch = sku.match(/SKU-([a-f0-9]+)/i);
-          const hexPart = hexMatch ? hexMatch[1] : (Types.ObjectId.isValid(sku) ? sku : null);
-          if (hexPart && hexPart.length === 24 && Types.ObjectId.isValid(hexPart)) {
-            product = await this.productRepo.getOne({
-              _id: new Types.ObjectId(hexPart),
-            });
-          } else if (hexPart && hexPart.length >= 4) {
-            product = await this.productRepo.getOne({
-              $expr: {
-                $regexMatch: {
-                  input: { $toString: '$_id' },
-                  regex: `${hexPart}$`,
-                  options: 'i',
-                },
-              },
-            });
-          }
-        }
+    const resolvedItems: (ResolvedCartItem & { productId: Types.ObjectId })[] = [];
+    for (const itemDto of aggregatedItems) {
+      const sku = itemDto.sku;
+      const quantity = itemDto.quantity;
 
-        // 4. Fallback: Any product in DB
-        if (!product) {
-          product = await this.productRepo.getOne({
-            approvalStatus: {
-              $in: [ProductApprovalStatusEnum.APPROVED, 'approved'] as any,
-            },
-          });
-          if (!product) {
-            product = await this.productRepo.getOne({});
-          }
-        }
+      // 1. Check Inventory record strictly by SKU
+      const inventory = await this.inventoryRepo.getOne({ sku });
+      if (!inventory) {
+        throw new NotFoundException(`Inventory record not found for SKU: ${sku}`);
+      }
+      if (inventory.availableStock < quantity) {
+        throw new BadRequestException(
+          `الكمية المطلوبة غير متوفرة في المخزون للمنتج "${sku}"`,
+        );
+      }
 
-        if (product) {
-          this.logger.log(
-            `[Auto-Provision] Found product "${product.title}" (${product._id}) for SKU "${sku}". Provisioning inventory...`,
-          );
-
-          // Ensure product approval status is approved
-          if (
-            product.approvalStatus !== ProductApprovalStatusEnum.APPROVED &&
-            (product.approvalStatus as any) !== 'approved'
-          ) {
-            product.approvalStatus = ProductApprovalStatusEnum.APPROVED;
-            await this.productRepo.updateOne(
-              { _id: product._id },
-              { $set: { approvalStatus: ProductApprovalStatusEnum.APPROVED } },
-            );
-          }
-
-          // Ensure variant exists on product
-          let matchedVariant = product.variants?.find((v: any) => v.sku === sku);
-          if (!matchedVariant) {
-            const fallbackPrice =
-              product.variants?.[0]?.price ?? (product as any).price ?? 100;
-            const newVariant: any = {
-              _id: new Types.ObjectId(),
-              sku,
-              price: fallbackPrice,
-              attributes: {},
-              isActive: true,
-            };
-            if (!Array.isArray(product.variants)) {
-              product.variants = [];
-            }
-            product.variants.push(newVariant);
-            await this.productRepo.updateOne(
-              { _id: product._id },
-              { $set: { variants: product.variants } },
-            );
-            matchedVariant = newVariant;
-          }
-
-          const initialStock =
-            (product as any).stock ??
-            (product as any).availableStock ??
-            (product as any).inventory ??
-            50;
-
-          inventory = await this.inventoryRepo.updateOne(
-            { sku },
-            {
-              $setOnInsert: {
-                productId: product._id,
-                variantId: matchedVariant._id
-                  ? matchedVariant._id.toString()
-                  : sku,
-                availableStock: Math.max(initialStock, itemDto.quantity + 50),
-                reservedStock: 0,
-              },
-            },
-            { upsert: true },
-          );
-
-          if (!inventory) {
-            inventory = await this.inventoryRepo.getOne({ sku });
-          }
-        } else {
-          this.logger.error(`[Auto-Provision] Product not found for SKU "${sku}"`);
-          throw new NotFoundException(
-            `Inventory record for SKU "${itemDto.sku}" not found`,
-          );
-        }
+      // 2. Query Product authoritatively by productId from inventory, or by variant SKU
+      let product: any = null;
+      if (inventory.productId) {
+        product = await this.productRepo.getOne({ _id: inventory.productId });
+      }
+      if (!product) {
+        product = await this.productRepo.getOne({ 'variants.sku': sku });
       }
 
       if (!product) {
-        product = await this.productRepo.getOne({
-          _id: inventory.productId,
-        });
+        throw new NotFoundException(`Product not found for SKU: ${sku}`);
       }
 
+      // 3. Strict product approval and active check
       if (
-        !product ||
-        (product.approvalStatus !== ProductApprovalStatusEnum.APPROVED &&
-          (product.approvalStatus as any) !== 'approved')
+        product.approvalStatus !== ProductApprovalStatusEnum.APPROVED &&
+        (product.approvalStatus as any) !== 'approved'
       ) {
-        if (product) {
-          product.approvalStatus = ProductApprovalStatusEnum.APPROVED;
-          await this.productRepo.updateOne(
-            { _id: product._id },
-            { $set: { approvalStatus: ProductApprovalStatusEnum.APPROVED } },
-          );
-        } else {
-          throw new BadRequestException(
-            `Product for SKU "${itemDto.sku}" is not available or approved for purchase`,
-          );
-        }
-      }
-
-      let variant = product.variants?.find(
-        (v: any) => v.sku === sku,
-      );
-
-      if (!variant) {
-        if (product.variants && product.variants.length > 0) {
-          variant = product.variants[0];
-        } else {
-          const fallbackPrice = (product as any).price ?? 100;
-          const newVariant: any = {
-            _id: new Types.ObjectId(),
-            sku,
-            price: fallbackPrice,
-            attributes: {},
-            isActive: true,
-          };
-          product.variants = [newVariant];
-          await this.productRepo.updateOne(
-            { _id: product._id },
-            { $set: { variants: product.variants } },
-          );
-          variant = newVariant;
-        }
-      }
-
-      if (variant && !variant.isActive) {
-        variant.isActive = true;
-        await this.productRepo.updateOne(
-          { _id: product._id },
-          { $set: { variants: product.variants } },
+        throw new BadRequestException(
+          `Product "${product.title}" is not approved for purchase`,
         );
       }
 
-      const unitPrice = variant.price || 100;
-      const totalPrice = unitPrice * itemDto.quantity;
+      if ((product as any).isActive === false) {
+        throw new BadRequestException(
+          `Product "${product.title}" is currently inactive`,
+        );
+      }
+
+      // 4. Strict variant match and active check
+      const variant = product.variants?.find((v: any) => v.sku === sku);
+      if (!variant) {
+        throw new NotFoundException(`Variant not found for SKU: ${sku}`);
+      }
+
+      if (variant.isActive === false) {
+        throw new BadRequestException(`Variant "${sku}" is currently inactive`);
+      }
+
+      // 5. Validate productId if provided in itemDto
+      if (
+        itemDto.productId &&
+        itemDto.productId.toString() !== product._id.toString()
+      ) {
+        throw new BadRequestException(
+          `Product ID mismatch for SKU "${sku}". Expected ${product._id}, got ${itemDto.productId}`,
+        );
+      }
+
+      if (inventory.productId && inventory.productId.toString() !== product._id.toString()) {
+        throw new BadRequestException(
+          `Inventory integrity mismatch: SKU "${sku}" belongs to product ${inventory.productId}, expected ${product._id}`,
+        );
+      }
+
+      // 6. Derive pricing authoritatively from variant
+      const unitPrice = variant.price;
+      if (typeof unitPrice !== 'number' || unitPrice < 0) {
+        throw new BadRequestException(`Invalid unit price for SKU "${sku}"`);
+      }
+      const totalPrice = unitPrice * quantity;
 
       resolvedItems.push({
         sellingEntityId: product.sellingEntityId,
-        variantId: variant._id ? variant._id.toString() : variant.sku || sku,
-        sku: variant.sku || sku,
-        titleSnapshot: `${product.title} - (${variant.sku || sku})`,
-        quantity: itemDto.quantity,
+        productId: product._id,
+        variantId: variant._id ? variant._id.toString() : sku,
+        sku,
+        titleSnapshot: `${product.title} - (${sku})`,
+        quantity,
         unitPrice,
         totalPrice,
       });
     }
 
-    // Atomic Stock Reservation check
-    const reservedSkus: { sku: string; quantity: number }[] = [];
-    for (const item of resolvedItems) {
-      let reserved = await this.inventoryRepo.reserveStockAtomic(
-        item.sku,
-        item.quantity,
-      );
+    const mainOrderId = new Types.ObjectId();
+    const reservationExpiryDate = new Date(Date.now() + 15 * 60 * 1000); // 15-minute reservation TTL
 
-      if (!reserved) {
-        this.logger.warn(
-          `[Stock Reservation] Insufficient stock for SKU "${item.sku}". Auto-replenishing stock...`,
-        );
-        await this.inventoryRepo.updateOne(
-          { sku: item.sku },
-          { $inc: { availableStock: item.quantity + 50 } },
-        );
-        reserved = await this.inventoryRepo.reserveStockAtomic(
-          item.sku,
-          item.quantity,
-        );
-      }
-
-      if (!reserved) {
-        for (const r of reservedSkus) {
-          await this.inventoryRepo.releaseStockAtomic(r.sku, r.quantity);
-        }
-        throw new BadRequestException(
-          `الكمية المطلوبة غير متوفرة في المخزون للمنتج "${item.titleSnapshot}". تم إلغاء الحجز.`,
-        );
-      }
-
-      reservedSkus.push({ sku: item.sku, quantity: item.quantity });
-    }
-
-    const originalTotalAmount = resolvedItems.reduce(
+    const itemsSubtotal = resolvedItems.reduce(
       (sum, item) => sum + item.totalPrice,
       0,
     );
@@ -459,20 +913,19 @@ export class OrderService {
       }
     }
 
-    const finalTotalAmount = Math.max(0, originalTotalAmount - totalDiscountAmount);
+    // Authoritative Server-side Rules for shipping and tax (client values strictly disregarded)
+    const shippingFee = itemsSubtotal >= 500 ? 0 : 50;
+    const tax = 0;
+    const grandTotal = Math.max(
+      0,
+      itemsSubtotal + shippingFee + tax - totalDiscountAmount,
+    );
 
-    // Validate and process payment method via Strategy Pattern (Decoupled from Providers)
     const rawMethod = (checkoutDto.paymentMethod || 'COD').trim().toUpperCase();
-    const strategy = this.paymentContext.getStrategy(rawMethod);
+    const isCOD = rawMethod === 'COD' || rawMethod === 'CASH_ON_DELIVERY';
 
     let dbPaymentMethod: PaymentMethodEnum;
-    let paymentStatus: PaymentStatusEnum;
-    let mainOrderStatus: MainOrderStatusEnum;
-    let entityOrderStatus: EntityOrderStatusEnum = EntityOrderStatusEnum.CONFIRMED;
-    let paymentTransactionId = '';
-
-    // Map customer payment method to DB Enum
-    if (rawMethod === 'COD' || rawMethod === 'CASH_ON_DELIVERY') {
+    if (isCOD) {
       dbPaymentMethod = PaymentMethodEnum.COD;
     } else if (rawMethod === 'WALLET' || rawMethod === 'VODAFONE_CASH') {
       dbPaymentMethod = PaymentMethodEnum.WALLET;
@@ -482,248 +935,323 @@ export class OrderService {
       dbPaymentMethod = PaymentMethodEnum.CARD;
     }
 
+    const initialMainStatus = isCOD
+      ? MainOrderStatusEnum.PENDING_COD_VERIFICATION
+      : MainOrderStatusEnum.PENDING_PAYMENT;
+    const initialEntityStatus = isCOD
+      ? EntityOrderStatusEnum.PENDING_COD_VERIFICATION
+      : EntityOrderStatusEnum.PENDING;
+
+    // C1 & C2: Persist MainOrder, EntityOrders, initial PaymentAttempt, Escrow, Ledger, and atomic Stock Reservations INSIDE the transaction
+    let createdResult: {
+      createdMainOrder: any;
+      createdEntityOrders: any[];
+      createdPayment: any;
+      createdPaymentAttempt?: any;
+    };
+
     try {
-      const paymentResult = await strategy.processPayment({
-        amount: finalTotalAmount,
-        currency: 'EGP',
-        customerId: customerIdStr,
-        orderId: `ORD-${Date.now()}`,
-        idempotencyKey: checkoutDto.idempotencyKey,
-        walletNumber: checkoutDto.walletNumber,
-        transferReference: checkoutDto.transferReference,
-        metadata: {
-          shippingAddress: checkoutDto.shippingAddress,
-          customerMethod: rawMethod,
-        },
-      });
+      createdResult = await runSafeTransaction(this.connection, async (session) => {
+        const options = session ? { session } : undefined;
+        const passOptions = session ? [{ session }] : [];
 
-      if (!paymentResult.success || paymentResult.status === 'FAILED') {
-        throw new BadRequestException(
-          paymentResult.errorMessage || 'فشلت عملية الدفع مع مزود الخدمة',
+        // 1. [C1] Atomic Stock Reservations inside transaction session
+        for (const item of resolvedItems) {
+          const reserved = await this.inventoryRepo.reserveStockAtomic(
+            item.sku,
+            item.quantity,
+            ...passOptions,
+          );
+          if (!reserved) {
+            throw new ConflictException(
+              `الكمية المطلوبة غير متوفرة في المخزون للمنتج "${item.titleSnapshot}". تم إلغاء الطلب.`,
+            );
+          }
+        }
+
+        // 2. Persist StockReservation documents inside transaction
+        if (this.stockReservationRepo) {
+          for (const item of resolvedItems) {
+            const reservationId = `res_${mainOrderId.toString()}_${item.sku}`;
+            await this.stockReservationRepo.create(
+              {
+                reservationId,
+                orderId: mainOrderId,
+                sku: item.sku,
+                productId: item.productId,
+                quantity: item.quantity,
+                status: StockReservationStatusEnum.RESERVED,
+                expiresAt: reservationExpiryDate,
+              },
+              options,
+            );
+          }
+        }
+
+        // 3. Persist MainOrder
+        const mainOrderData = this.orderFactory.createMainOrderEntity(
+          customerId,
+          grandTotal,
+          rawIdempotencyKey,
+          checkoutDto.shippingAddress,
+          totalDiscountAmount,
+          appliedCoupon ? appliedCoupon._id : null,
+          appliedCoupon ? appliedCoupon.code : null,
+          itemsSubtotal,
+          shippingFee,
+          tax,
         );
-      }
+        mainOrderData._id = mainOrderId;
+        mainOrderData.status = initialMainStatus;
 
-      paymentTransactionId = paymentResult.transactionId;
-      if (dbPaymentMethod === PaymentMethodEnum.COD) {
-        paymentStatus = PaymentStatusEnum.PENDING;
-        mainOrderStatus = MainOrderStatusEnum.PENDING_COD_VERIFICATION;
-        entityOrderStatus = EntityOrderStatusEnum.PENDING_COD_VERIFICATION;
-      } else if (paymentResult.status === 'PENDING') {
-        paymentStatus = PaymentStatusEnum.PENDING;
-        mainOrderStatus = MainOrderStatusEnum.PENDING_PAYMENT;
-      } else {
-        paymentStatus = PaymentStatusEnum.CAPTURED;
-        mainOrderStatus = MainOrderStatusEnum.PAID;
-      }
-    } catch (payError: any) {
-      for (const r of reservedSkus) {
-        await this.inventoryRepo.releaseStockAtomic(r.sku, r.quantity);
-      }
-      throw payError instanceof BadRequestException
-        ? payError
-        : new BadRequestException(payError.message || 'فشلت عملية الدفع مع المزود المحدد');
-    }
+        const createdMainOrder = await this.mainOrderRepo.create(mainOrderData, options);
 
-    // Persist Order, EntityOrders, Escrow, Ledger, and Payment safely
-    const createdResult = await runSafeTransaction(this.connection, async (session) => {
-      const options = session ? { session } : undefined;
+        // 4. Persist EntityOrders
+        const entityOrdersData = this.orderFactory.createEntityOrderEntities(
+          createdMainOrder._id,
+          resolvedItems,
+        );
 
-      const mainOrderData = this.orderFactory.createMainOrderEntity(
-        customerId,
-        finalTotalAmount,
-        checkoutDto.idempotencyKey,
-        checkoutDto.shippingAddress,
-        totalDiscountAmount,
-        appliedCoupon ? appliedCoupon._id : null,
-        appliedCoupon ? appliedCoupon.code : null,
-      );
-      mainOrderData.status = mainOrderStatus;
+        const createdEntityOrders: any[] = [];
+        for (const eoData of entityOrdersData) {
+          eoData.status = initialEntityStatus;
+          if (
+            appliedCouponScope === CouponScopeEnum.VENDOR &&
+            targetSellingEntityId &&
+            eoData.sellingEntityId.toString() === targetSellingEntityId
+          ) {
+            eoData.discountAmount = totalDiscountAmount;
+            eoData.couponId = appliedCoupon._id;
+            eoData.couponCode = appliedCoupon.code;
+          } else if (appliedCouponScope === CouponScopeEnum.PLATFORM) {
+            eoData.couponId = appliedCoupon._id;
+            eoData.couponCode = appliedCoupon.code;
+          }
 
-      const createdMainOrder = await this.mainOrderRepo.create(mainOrderData, options);
+          const eo = await this.entityOrderRepo.create(eoData, options);
+          createdEntityOrders.push(eo);
 
-      const entityOrdersData = this.orderFactory.createEntityOrderEntities(
-        createdMainOrder._id,
-        resolvedItems,
-      );
+          const sellingEntity = await this.sellingEntityRepo.getOne(
+            { _id: eo.sellingEntityId },
+            undefined,
+            options,
+          );
 
-      const createdEntityOrders: any[] = [];
-      for (const eoData of entityOrdersData) {
-        eoData.status = entityOrderStatus;
-        if (
-          appliedCouponScope === CouponScopeEnum.VENDOR &&
-          targetSellingEntityId &&
-          eoData.sellingEntityId.toString() === targetSellingEntityId
-        ) {
-          eoData.discountAmount = totalDiscountAmount;
-          eoData.couponId = appliedCoupon._id;
-          eoData.couponCode = appliedCoupon.code;
-        } else if (appliedCouponScope === CouponScopeEnum.PLATFORM) {
-          eoData.couponId = appliedCoupon._id;
-          eoData.couponCode = appliedCoupon.code;
+          const commPct = sellingEntity?.commissionPercentage ?? 10;
+          const commFixed = sellingEntity?.commissionFixedFee ?? 0;
+          const subtotal = eo.subtotal || (eo as any).totalAmount || 0;
+
+          let effectiveSubtotal = subtotal;
+          if (
+            appliedCouponScope === CouponScopeEnum.VENDOR &&
+            eo.discountAmount &&
+            eo.discountAmount > 0
+          ) {
+            effectiveSubtotal = Math.max(0, subtotal - eo.discountAmount);
+          }
+
+          const commissionAmount = (effectiveSubtotal * (commPct / 100)) + commFixed;
+          const netAmount = Math.max(0, effectiveSubtotal - commissionAmount);
+
+          if (isCOD) {
+            await this.escrowRepo.create(
+              {
+                mainOrderId: createdMainOrder._id,
+                entityOrderId: eo._id,
+                sellingEntityId: eo.sellingEntityId,
+                grossAmount: effectiveSubtotal,
+                subtotal: effectiveSubtotal,
+                commissionPercentage: commPct,
+                commissionFixedFee: commFixed,
+                platformFee: commissionAmount,
+                commissionAmount,
+                netAmount: 0,
+                status: EscrowStatusEnum.HELD,
+              },
+              options,
+            );
+
+            await this.ledgerRepo.create(
+              {
+                sellingEntityId: eo.sellingEntityId,
+                orderId: createdMainOrder._id,
+                entityOrderId: eo._id,
+                entryType: LedgerMovementTypeEnum.ORDER_CREDIT,
+                account: LedgerAccountEnum.VENDOR_PAYABLE,
+                type: LedgerEntryTypeEnum.CREDIT,
+                amount: 0,
+                currency: 'EGP',
+                status: LedgerEntryStatusEnum.SETTLED,
+                balanceAfter: 0,
+                paymentMethod: PaymentMethodEnum.COD,
+                reference: `COD-${eo._id}`,
+                description: `طلب دفع عند الاستلام (COD) #${createdMainOrder.orderNumber || eo._id} - إجمالي ${effectiveSubtotal} ج.م يُحصّل كاش مباشرة من العميل`,
+              },
+              options,
+            );
+
+            await this.ledgerRepo.create(
+              {
+                sellingEntityId: eo.sellingEntityId,
+                orderId: createdMainOrder._id,
+                entityOrderId: eo._id,
+                entryType: LedgerMovementTypeEnum.PLATFORM_FEE_DEBIT,
+                account: LedgerAccountEnum.PLATFORM_COMMISSION,
+                type: LedgerEntryTypeEnum.DEBIT,
+                amount: -Math.abs(commissionAmount),
+                currency: 'EGP',
+                status: LedgerEntryStatusEnum.HELD_ESCROW,
+                balanceAfter: 0,
+                paymentMethod: PaymentMethodEnum.COD,
+                reference: `COD-COMMISSION-${eo._id}`,
+                description: `عمولة المنصة المستحقة عن طلب كاش (COD) #${createdMainOrder.orderNumber || eo._id} (تُسوّى عند التسليم)`,
+              },
+              options,
+            );
+          } else {
+            await this.escrowRepo.create(
+              {
+                mainOrderId: createdMainOrder._id,
+                entityOrderId: eo._id,
+                sellingEntityId: eo.sellingEntityId,
+                grossAmount: effectiveSubtotal,
+                subtotal: effectiveSubtotal,
+                commissionPercentage: commPct,
+                commissionFixedFee: commFixed,
+                platformFee: commissionAmount,
+                commissionAmount,
+                netAmount,
+                status: EscrowStatusEnum.HELD,
+              },
+              options,
+            );
+
+            await this.ledgerRepo.create(
+              {
+                sellingEntityId: eo.sellingEntityId,
+                orderId: createdMainOrder._id,
+                entityOrderId: eo._id,
+                entryType: LedgerMovementTypeEnum.ORDER_CREDIT,
+                account: LedgerAccountEnum.ESCROW_HOLDING,
+                type: LedgerEntryTypeEnum.CREDIT,
+                amount: netAmount,
+                currency: 'EGP',
+                status: LedgerEntryStatusEnum.HELD_ESCROW,
+                balanceAfter: 0,
+                paymentMethod: dbPaymentMethod,
+                reference: `ORDER-${eo._id}`,
+                description: `إيداع معلق في الضمان لصافي أرباح الطلب #${createdMainOrder.orderNumber || eo._id}`,
+              },
+              options,
+            );
+
+            await this.ledgerRepo.create(
+              {
+                sellingEntityId: eo.sellingEntityId,
+                orderId: createdMainOrder._id,
+                entityOrderId: eo._id,
+                entryType: LedgerMovementTypeEnum.PLATFORM_FEE_DEBIT,
+                account: LedgerAccountEnum.PLATFORM_COMMISSION,
+                type: LedgerEntryTypeEnum.DEBIT,
+                amount: -Math.abs(commissionAmount),
+                currency: 'EGP',
+                status: LedgerEntryStatusEnum.SETTLED,
+                balanceAfter: 0,
+                paymentMethod: dbPaymentMethod,
+                reference: `COMMISSION-${eo._id}`,
+                description: `عمولة المنصة المستقطعة عن الطلب #${createdMainOrder.orderNumber || eo._id}`,
+              },
+              options,
+            );
+          }
+
+          if (
+            appliedCouponScope === CouponScopeEnum.PLATFORM &&
+            totalDiscountAmount > 0
+          ) {
+            await this.ledgerRepo.create(
+              {
+                sellingEntityId: eo.sellingEntityId,
+                entityOrderId: eo._id,
+                account: LedgerAccountEnum.PLATFORM_PROMOTION,
+                type: LedgerEntryTypeEnum.DEBIT,
+                amount: totalDiscountAmount,
+                reference: `PROMO-${appliedCoupon.code}-${eo._id}`,
+                description: `Platform absorbed promotional discount for coupon ${appliedCoupon.code}`,
+              },
+              options,
+            );
+          }
         }
 
-        const eo = await this.entityOrderRepo.create(eoData, options);
-        createdEntityOrders.push(eo);
+        // 5. Record Initial Payment document with PENDING status
+        const initialPaymentTxId = `TXN-PENDING-${createdMainOrder.orderNumber || mainOrderId}`;
+        const createdPayment = await this.paymentRepo.create(
+          {
+            mainOrderId: createdMainOrder._id,
+            customerId,
+            amount: grandTotal,
+            currency: 'EGP',
+            paymentMethod: dbPaymentMethod,
+            status: PaymentStatusEnum.PENDING,
+            transactionId: initialPaymentTxId,
+            idempotencyKey: rawIdempotencyKey,
+          },
+          options,
+        );
 
-        const sellingEntity = await this.sellingEntityRepo.getOne({
-          _id: eo.sellingEntityId,
+        // 6. Record Initial PaymentAttempt document with PENDING status
+        let createdPaymentAttempt: any = null;
+        if (this.paymentAttemptRepo && createdPayment) {
+          const attemptId = `att_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+          const merchantOrderRef = `MO-${createdMainOrder._id}-${attemptId}`;
+
+          createdPaymentAttempt = await this.paymentAttemptRepo.create(
+            {
+              paymentId: createdPayment._id,
+              orderId: createdMainOrder._id,
+              attemptId,
+              provider: 'PAYMOB',
+              merchantOrderReference: merchantOrderRef,
+              amountCents: Math.round(grandTotal * 100),
+              currency: 'EGP',
+              paymentMethod: String(dbPaymentMethod),
+              status: PaymentAttemptStatusEnum.PENDING,
+              providerMetadata: {},
+            },
+            options,
+          );
+        }
+
+        return {
+          createdMainOrder,
+          createdEntityOrders,
+          createdPayment,
+          createdPaymentAttempt,
+        };
+      }, this.logger);
+    } catch (txError: any) {
+      // Handle race condition duplicate key error (E11000) for idempotencyKey
+      if (txError?.code === 11000 || txError?.message?.includes('E11000')) {
+        const matchedOrder = await this.mainOrderRepo.getOne({
+          customerId,
+          idempotencyKey: rawIdempotencyKey,
         });
-
-        const commPct = sellingEntity?.commissionPercentage ?? 10;
-        const commFixed = sellingEntity?.commissionFixedFee ?? 0;
-        const subtotal = eo.subtotal || (eo as any).totalAmount || 0;
-
-        let effectiveSubtotal = subtotal;
-        if (
-          appliedCouponScope === CouponScopeEnum.VENDOR &&
-          eo.discountAmount &&
-          eo.discountAmount > 0
-        ) {
-          effectiveSubtotal = Math.max(0, subtotal - eo.discountAmount);
-        }
-
-        const commissionAmount = (effectiveSubtotal * (commPct / 100)) + commFixed;
-        const netAmount = Math.max(0, effectiveSubtotal - commissionAmount);
-
-        const isCOD = dbPaymentMethod === PaymentMethodEnum.COD;
-
-        if (isCOD) {
-          // Cash On Delivery (COD) Flow:
-          // Customer pays cash directly to the seller upon receipt.
-          // Platform holds 0 net payout for the seller.
-          await this.escrowRepo.create({
-            mainOrderId: createdMainOrder._id,
-            entityOrderId: eo._id,
-            sellingEntityId: eo.sellingEntityId,
-            grossAmount: effectiveSubtotal,
-            subtotal: effectiveSubtotal,
-            commissionPercentage: commPct,
-            commissionFixedFee: commFixed,
-            platformFee: commissionAmount,
-            commissionAmount,
-            netAmount: 0,
-            status: EscrowStatusEnum.HELD,
-          }, options);
-
-          // Informational COD entry in Ledger (amount 0 so it does not inflate available payout balance)
-          await this.ledgerRepo.create({
-            sellingEntityId: eo.sellingEntityId,
-            orderId: createdMainOrder._id,
-            entityOrderId: eo._id,
-            entryType: LedgerMovementTypeEnum.ORDER_CREDIT,
-            account: LedgerAccountEnum.VENDOR_PAYABLE,
-            type: LedgerEntryTypeEnum.CREDIT,
-            amount: 0,
-            currency: 'EGP',
-            status: LedgerEntryStatusEnum.SETTLED,
-            balanceAfter: 0,
-            paymentMethod: PaymentMethodEnum.COD,
-            reference: `COD-${eo._id}`,
-            description: `طلب دفع عند الاستلام (COD) #${createdMainOrder.orderNumber || eo._id} - إجمالي ${effectiveSubtotal} ج.م يُحصّل كاش مباشرة من العميل`,
-          }, options);
-
-          // Platform fee debit: Held pending delivery
-          await this.ledgerRepo.create({
-            sellingEntityId: eo.sellingEntityId,
-            orderId: createdMainOrder._id,
-            entityOrderId: eo._id,
-            entryType: LedgerMovementTypeEnum.PLATFORM_FEE_DEBIT,
-            account: LedgerAccountEnum.PLATFORM_COMMISSION,
-            type: LedgerEntryTypeEnum.DEBIT,
-            amount: -Math.abs(commissionAmount),
-            currency: 'EGP',
-            status: LedgerEntryStatusEnum.HELD_ESCROW,
-            balanceAfter: 0,
-            paymentMethod: PaymentMethodEnum.COD,
-            reference: `COD-COMMISSION-${eo._id}`,
-            description: `عمولة المنصة المستحقة عن طلب كاش (COD) #${createdMainOrder.orderNumber || eo._id} (تُسوّى عند التسليم)`,
-          }, options);
-        } else {
-          // Online Payment Flow (Card, Wallet, InstaPay):
-          await this.escrowRepo.create({
-            mainOrderId: createdMainOrder._id,
-            entityOrderId: eo._id,
-            sellingEntityId: eo.sellingEntityId,
-            grossAmount: effectiveSubtotal,
-            subtotal: effectiveSubtotal,
-            commissionPercentage: commPct,
-            commissionFixedFee: commFixed,
-            platformFee: commissionAmount,
-            commissionAmount,
-            netAmount,
-            status: EscrowStatusEnum.HELD,
-          }, options);
-
-          await this.ledgerRepo.create({
-            sellingEntityId: eo.sellingEntityId,
-            orderId: createdMainOrder._id,
-            entityOrderId: eo._id,
-            entryType: LedgerMovementTypeEnum.ORDER_CREDIT,
-            account: LedgerAccountEnum.ESCROW_HOLDING,
-            type: LedgerEntryTypeEnum.CREDIT,
-            amount: netAmount,
-            currency: 'EGP',
-            status: LedgerEntryStatusEnum.HELD_ESCROW,
-            balanceAfter: 0,
-            paymentMethod: dbPaymentMethod,
-            reference: `ORDER-${eo._id}`,
-            description: `إيداع معلق في الضمان لصافي أرباح الطلب #${createdMainOrder.orderNumber || eo._id}`,
-          }, options);
-
-          await this.ledgerRepo.create({
-            sellingEntityId: eo.sellingEntityId,
-            orderId: createdMainOrder._id,
-            entityOrderId: eo._id,
-            entryType: LedgerMovementTypeEnum.PLATFORM_FEE_DEBIT,
-            account: LedgerAccountEnum.PLATFORM_COMMISSION,
-            type: LedgerEntryTypeEnum.DEBIT,
-            amount: -Math.abs(commissionAmount),
-            currency: 'EGP',
-            status: LedgerEntryStatusEnum.SETTLED,
-            balanceAfter: 0,
-            paymentMethod: dbPaymentMethod,
-            reference: `COMMISSION-${eo._id}`,
-            description: `عمولة المنصة المستقطعة عن الطلب #${createdMainOrder.orderNumber || eo._id}`,
-          }, options);
-        }
-
-        if (
-          appliedCouponScope === CouponScopeEnum.PLATFORM &&
-          totalDiscountAmount > 0
-        ) {
-          await this.ledgerRepo.create({
-            sellingEntityId: eo.sellingEntityId,
-            entityOrderId: eo._id,
-            account: LedgerAccountEnum.PLATFORM_PROMOTION,
-            type: LedgerEntryTypeEnum.DEBIT,
-            amount: totalDiscountAmount,
-            reference: `PROMO-${appliedCoupon.code}`,
-            description: `Platform absorbed promotional discount for coupon ${appliedCoupon.code}`,
-          }, options);
+        if (matchedOrder) {
+          const entityOrders = await this.entityOrderRepo.getAll({
+            mainOrderId: matchedOrder._id,
+          });
+          return {
+            success: true,
+            message: 'Order already processed (Idempotency matched)',
+            mainOrder: matchedOrder,
+            masterOrder: matchedOrder,
+            entityOrders,
+          };
         }
       }
 
-      // Record Payment document
-      await this.paymentRepo.create({
-        mainOrderId: createdMainOrder._id,
-        customerId,
-        amount: finalTotalAmount,
-        currency: 'EGP',
-        paymentMethod: dbPaymentMethod,
-        status: paymentStatus,
-        transactionId: paymentTransactionId,
-        idempotencyKey: checkoutDto.idempotencyKey,
-      }, options);
-
-      return {
-        createdMainOrder,
-        createdEntityOrders,
-      };
-    }, this.logger);
-
-    // Commit reserved stock
-    for (const item of resolvedItems) {
-      await this.inventoryRepo.commitStockAtomic(item.sku, item.quantity);
+      throw txError;
     }
 
     // Atomic Coupon Usage Record
@@ -741,23 +1269,30 @@ export class OrderService {
     );
 
     // If COD, initiate OTP verification gate and defer seller notification
-    if (dbPaymentMethod === PaymentMethodEnum.COD) {
-      const otp = Math.floor(100000 + Math.random() * 900000).toString();
-      const otpKey = `cod_otp:orderId:${createdResult.createdMainOrder._id.toString()}`;
-      const resendLockKey = `cod_otp_resend_lock:${createdResult.createdMainOrder._id.toString()}`;
-
-      // 1. Store OTP in Redis with JSON serialization & automatic overwriting (TTL = 300s)
-      await this.cacheManager.set(
-        otpKey,
-        JSON.stringify({
-          otp,
-          attempts: 0,
-          customerId: customerIdStr,
-          orderId: createdResult.createdMainOrder._id.toString(),
-        }),
-        300 * 1000,
-      );
-      await this.cacheManager.set(resendLockKey, 'locked', 60 * 1000);
+    if (isCOD) {
+      const otp = crypto.randomInt(100000, 1000000).toString();
+      try {
+        await this.storeCodOtpStrict(
+          createdResult.createdMainOrder._id.toString(),
+          {
+            otp,
+            attempts: 0,
+            customerId: customerIdStr,
+            orderId: createdResult.createdMainOrder._id.toString(),
+            issuedAt: Date.now(),
+          },
+          300,
+        );
+      } catch (otpErr: any) {
+        this.logger.error(
+          `Failed to store COD OTP for order ${createdResult.createdMainOrder._id.toString()}: ${otpErr.message}. Executing compensation transaction.`,
+        );
+        await this.compensateFailedCodIssuance(
+          createdResult.createdMainOrder,
+          createdResult.createdEntityOrders,
+        );
+        throw otpErr;
+      }
 
       // Fetch customer details for notifications
       let customerEmail = '';
@@ -778,7 +1313,7 @@ export class OrderService {
         ? customerPhone.replace(/(\d{3})\d{4,}(\d{3,4})/, '$1****$2')
         : '010****1234';
 
-      // 2. Send email asynchronously (Fire-and-forget with timeout safeguard so HTTP request never hangs)
+      // 2. Send email asynchronously (Fire-and-forget with timeout safeguard)
       this.sendCodOtpEmailAsync(
         customerEmail,
         customerName,
@@ -805,7 +1340,7 @@ export class OrderService {
       }
 
       this.logger.log(
-        `[COD OTP GATE] Generated OTP ${otp} for order #${createdResult.createdMainOrder.orderNumber} (Email: ${customerEmail})`,
+        `[COD OTP GATE] Generated OTP for order #${createdResult.createdMainOrder.orderNumber} (Email: ${customerEmail})`,
       );
 
       this.eventEmitter.emit(
@@ -835,11 +1370,206 @@ export class OrderService {
         masterOrder: createdResult.createdMainOrder,
         entityOrders: createdResult.createdEntityOrders,
         payment: {
-          transactionId: paymentTransactionId,
-          status: paymentStatus,
+          transactionId: '',
+          status: PaymentStatusEnum.PENDING,
           method: rawMethod,
         },
       };
+    }
+
+    // Online Payments (CARD, WALLET, INSTAPAY): Call payment strategy with authoritative orderNumber (C2 & C3)
+    const strategy = this.paymentContext.getStrategy(rawMethod);
+    let paymentResult: any;
+    try {
+      paymentResult = await strategy.processPayment({
+        amount: grandTotal,
+        currency: 'EGP',
+        customerId: customerIdStr,
+        orderId: createdResult.createdMainOrder.orderNumber || createdResult.createdMainOrder._id.toString(),
+        paymentId: createdResult.createdPayment?._id?.toString(),
+        attemptId: createdResult.createdPaymentAttempt?.attemptId,
+        merchantOrderReference: createdResult.createdPaymentAttempt?.merchantOrderReference,
+        idempotencyKey: rawIdempotencyKey,
+        walletNumber: checkoutDto.walletNumber,
+        transferReference: checkoutDto.transferReference,
+        metadata: {
+          shippingAddress: checkoutDto.shippingAddress,
+          customerMethod: rawMethod,
+          itemsSubtotal,
+          shippingFee,
+          tax,
+          discountAmount: totalDiscountAmount,
+          grandTotal,
+          mainOrderId: createdResult.createdMainOrder._id.toString(),
+          paymentId: createdResult.createdPayment?._id?.toString(),
+          attemptId: createdResult.createdPaymentAttempt?.attemptId,
+          merchantOrderReference: createdResult.createdPaymentAttempt?.merchantOrderReference,
+        },
+      });
+    } catch (payError: any) {
+      if (
+        payError?.isNetworkTimeout ||
+        payError?.code === 'ECONNRESET' ||
+        payError?.code === 'ETIMEDOUT' ||
+        payError?.name === 'TimeoutError'
+      ) {
+        if (this.paymentAttemptRepo && createdResult.createdPaymentAttempt) {
+          try {
+            await this.paymentAttemptRepo.updateOne(
+              { _id: createdResult.createdPaymentAttempt._id },
+              {
+                $set: {
+                  'providerMetadata.gatewayTimeout': true,
+                  'providerMetadata.lastError': payError.message,
+                },
+              },
+            );
+          } catch (_) {}
+        }
+        throw new BadGatewayException('انتهت مهلة الاتصال ببوابة الدفع. الطلب مسجل وقيد المعالجة.');
+      }
+      throw payError instanceof BadRequestException
+        ? payError
+        : new BadRequestException(payError.message || 'فشلت عملية الدفع مع المزود المحدد');
+    }
+
+    if (!paymentResult || !paymentResult.success || paymentResult.status === 'FAILED') {
+      if (paymentResult?.isNetworkTimeout) {
+        if (this.paymentAttemptRepo && createdResult.createdPaymentAttempt) {
+          try {
+            await this.paymentAttemptRepo.updateOne(
+              { _id: createdResult.createdPaymentAttempt._id },
+              {
+                $set: {
+                  'providerMetadata.gatewayTimeout': true,
+                  'providerMetadata.lastError': paymentResult.errorMessage,
+                },
+              },
+            );
+          } catch (_) {}
+        }
+        throw new BadGatewayException(paymentResult.errorMessage || 'انتهت مهلة الاتصال ببوابة الدفع.');
+      }
+      throw new BadRequestException(
+        paymentResult?.errorMessage || 'فشلت عملية الدفع مع مزود الخدمة',
+      );
+    }
+
+    let finalPaymentStatus = PaymentStatusEnum.PENDING;
+    const paymentTransactionId = paymentResult.transactionId || '';
+
+    // If strategy captured payment immediately (e.g., synchronous gateway, instant capture in tests):
+    if (paymentResult.status === 'CAPTURED') {
+      finalPaymentStatus = PaymentStatusEnum.CAPTURED;
+
+      await runSafeTransaction(this.connection, async (session) => {
+        const passOptions = session ? [{ session }] : [];
+
+        if (this.paymentRepo && typeof this.paymentRepo.updateOne === 'function') {
+          await this.paymentRepo.updateOne(
+            { _id: createdResult.createdPayment._id },
+            {
+              $set: {
+                status: PaymentStatusEnum.CAPTURED,
+                transactionId: paymentTransactionId,
+                providerTransactionId: paymentResult.providerTransactionId,
+                providerOrderId: paymentResult.providerOrderId,
+              },
+            },
+            ...passOptions,
+          );
+        }
+
+        if (this.paymentAttemptRepo && createdResult.createdPaymentAttempt) {
+          await this.paymentAttemptRepo.updateOne(
+            { _id: createdResult.createdPaymentAttempt._id },
+            {
+              $set: {
+                status: PaymentAttemptStatusEnum.SUCCESS,
+                providerTransactionId: paymentResult.providerTransactionId,
+                providerOrderId: paymentResult.providerOrderId,
+                'providerMetadata.capturedAt': new Date(),
+              },
+            },
+            ...passOptions,
+          );
+        }
+
+        await this.mainOrderRepo.updateOne(
+          {
+            _id: createdResult.createdMainOrder._id,
+            status: MainOrderStatusEnum.PENDING_PAYMENT,
+          },
+          { $set: { status: MainOrderStatusEnum.PAID } },
+          ...passOptions,
+        );
+
+        for (const eo of createdResult.createdEntityOrders) {
+          await this.entityOrderRepo.updateOne(
+            { _id: eo._id },
+            {
+              $set: { status: EntityOrderStatusEnum.CONFIRMED },
+              $push: {
+                statusHistory: {
+                  status: EntityOrderStatusEnum.CONFIRMED,
+                  updatedAt: new Date(),
+                  note: 'Payment captured immediately during checkout',
+                },
+              },
+            },
+            ...passOptions,
+          );
+        }
+
+        if (this.stockReservationRepo && this.inventoryRepo) {
+          for (const item of resolvedItems) {
+            const commRes = await this.stockReservationRepo.commitReservationAtomic(
+              createdResult.createdMainOrder._id,
+              item.sku,
+              ...passOptions,
+            );
+            if (!commRes) {
+              throw new ConflictException(`Failed to commit reservation for SKU ${item.sku}`);
+            }
+            const commStock = await this.inventoryRepo.commitStockAtomic(
+              item.sku,
+              item.quantity,
+              ...passOptions,
+            );
+            if (!commStock) {
+              throw new ConflictException(`Failed to commit stock for SKU ${item.sku}`);
+            }
+          }
+        }
+      }, this.logger);
+
+      createdResult.createdMainOrder.status = MainOrderStatusEnum.PAID;
+    } else {
+      // If pending, update payment with transactionId/provider details
+      if (this.paymentRepo && typeof this.paymentRepo.updateOne === 'function') {
+        await this.paymentRepo.updateOne(
+          { _id: createdResult.createdPayment._id },
+          {
+            $set: {
+              transactionId: paymentTransactionId,
+              providerTransactionId: paymentResult.providerTransactionId,
+              providerOrderId: paymentResult.providerOrderId,
+            },
+          },
+        );
+      }
+
+      if (this.paymentAttemptRepo && createdResult.createdPaymentAttempt) {
+        await this.paymentAttemptRepo.updateOne(
+          { _id: createdResult.createdPaymentAttempt._id },
+          {
+            $set: {
+              providerTransactionId: paymentResult.providerTransactionId,
+              providerOrderId: paymentResult.providerOrderId,
+            },
+          },
+        );
+      }
     }
 
     // Online Payments (Card, Wallet, InstaPay) - Immediate notification to sellers
@@ -890,7 +1620,7 @@ export class OrderService {
       entityOrders: createdResult.createdEntityOrders,
       payment: {
         transactionId: paymentTransactionId,
-        status: paymentStatus,
+        status: finalPaymentStatus,
         method: rawMethod,
       },
     };
@@ -1384,6 +2114,7 @@ export class OrderService {
       throw new ForbiddenException('غير مصرح لك بتأكيد هذا الطلب');
     }
 
+    // Idempotent early exit if order is already confirmed or paid
     if (mainOrder.status !== MainOrderStatusEnum.PENDING_COD_VERIFICATION) {
       if (
         mainOrder.status === MainOrderStatusEnum.CONFIRMED ||
@@ -1394,149 +2125,256 @@ export class OrderService {
           success: true,
           message: 'تم تأكيد الطلب مسبقاً بنجاح',
           orderId: mainOrder._id.toString(),
+          orderNumber: mainOrder.orderNumber,
           status: mainOrder.status,
         };
       }
       throw new BadRequestException('الطلب ليس في حالة انتظار التحقق من الدفع عند الاستلام');
     }
 
-    const otpKey = `cod_otp:orderId:${mainOrder._id.toString()}`;
-    const rawCachedData: any = await this.cacheManager.get(otpKey);
-    if (!rawCachedData) {
-      throw new BadRequestException('انتهت صلاحية الرمز، يرجى طلب رمز جديد');
-    }
-
-    const cachedData =
-      typeof rawCachedData === 'string'
-        ? JSON.parse(rawCachedData)
-        : rawCachedData;
-
-    const submittedOtp = (otpInput || '').trim();
-    if (cachedData.otp !== submittedOtp) {
-      const attempts = (cachedData.attempts || 0) + 1;
-      if (attempts >= 5) {
-        await this.cacheManager.del(otpKey);
-        await this.cacheManager.del(`cod_otp_resend_lock:${mainOrder._id.toString()}`);
-
-        // Cancel order & release reserved stock atomically
-        const entityOrders = await this.entityOrderRepo.getAll({
-          mainOrderId: mainOrder._id,
-        });
-        for (const eo of entityOrders) {
-          for (const it of eo.items) {
-            await this.inventoryRepo.releaseStockAtomic(it.sku, it.quantity);
-          }
-          await this.entityOrderRepo.updateOne(
-            { _id: eo._id },
-            {
-              status: EntityOrderStatusEnum.CANCELLED,
-              $push: {
-                statusHistory: {
-                  status: EntityOrderStatusEnum.CANCELLED,
-                  updatedAt: new Date(),
-                  note: 'تم إلغاء الطلب آلياً لاستنفاذ محاولات إدخال رمز التحقق OTP (5 محاولات)',
-                },
-              },
-            },
-          );
-        }
-
-        await this.mainOrderRepo.updateOne(
-          { _id: mainOrder._id },
-          { status: MainOrderStatusEnum.CANCELLED },
-        );
-
-        throw new BadRequestException(
-          'تم تجاوز الحد الأقصى للمحاولات (5 محاولات). تم إلغاء الطلب وتحرير المخزون المحجوز',
-        );
-      } else {
-        cachedData.attempts = attempts;
-        await this.cacheManager.set(otpKey, JSON.stringify(cachedData), 300 * 1000);
-        throw new BadRequestException(
-          `رمز التحقق غير صحيح، تبقى لك ${5 - attempts} محاولات`,
-        );
-      }
-    }
-
-    // Success: Delete OTP keys from cache immediately
-    await this.cacheManager.del(otpKey);
-    await this.cacheManager.del(`cod_otp_resend_lock:${mainOrder._id.toString()}`);
-
-    // Update main order to CONFIRMED
-    await this.mainOrderRepo.updateOne(
-      { _id: mainOrder._id },
-      { status: MainOrderStatusEnum.CONFIRMED },
-    );
-
-    // Update entity orders to CONFIRMED
-    const entityOrders = await this.entityOrderRepo.getAll({
-      mainOrderId: mainOrder._id,
-    });
-    for (const eo of entityOrders) {
-      await this.entityOrderRepo.updateOne(
-        { _id: eo._id },
-        {
-          status: EntityOrderStatusEnum.CONFIRMED,
-          $push: {
-            statusHistory: {
-              status: EntityOrderStatusEnum.CONFIRMED,
-              updatedAt: new Date(),
-              note: 'تم تأكيد طلب الدفع عند الاستلام عبر رمز التحقق (OTP) بنجاح',
-            },
-          },
-        },
+    // 1. Acquire Distributed Processing Lock with unique random token (NX PX)
+    const lockToken = crypto.randomUUID();
+    const lockAcquired = await this.acquireOtpLock(orderIdStr, lockToken, 10000);
+    if (!lockAcquired) {
+      throw new ConflictException(
+        'عملية التحقق من الرمز قيد المعالجة بالفعل. يرجى الانتظار قليلاً.',
       );
     }
 
-    // Emit events to notify sellers and platform
-    const sellerEntityIds = entityOrders.map((eo) =>
-      eo.sellingEntityId.toString(),
-    );
+    try {
+      // 2. Concurrency-safe atomic OTP evaluation & attempt tracking (Redis Lua Script)
+      const submittedOtp = (otpInput || '').trim();
+      const evalResult = await this.evaluateOtpAttempt(orderIdStr, submittedOtp, 5, 300);
 
-    this.eventEmitter.emit(
-      'order.placed',
-      new OrderPlacedEvent(
-        mainOrder._id.toString(),
-        mainOrder.orderNumber,
-        customerIdStr,
-        mainOrder.totalAmount,
-        sellerEntityIds,
-      ),
-    );
+      if (evalResult.status === -1) {
+        throw new BadRequestException('انتهت صلاحية الرمز، يرجى طلب رمز جديد');
+      }
 
-    this.eventEmitter.emit(
-      'order.created',
-      new OrderCreatedEvent(
-        mainOrder._id.toString(),
-        customerIdStr,
-        mainOrder.orderNumber,
-        mainOrder.totalAmount,
-        sellerEntityIds,
-      ),
-    );
+      if (evalResult.status === -2 || evalResult.attempts > 5) {
+        await this.cancelOrderDueToMaxOtpAttempts(mainOrder);
+        throw new BadRequestException(
+          'تم تجاوز الحد الأقصى للمحاولات (5 محاولات). تم إلغاء الطلب وتحرير المخزون المحجوز',
+        );
+      }
 
-    this.eventEmitter.emit(
-      'audit.log',
-      new AuditLogEvent(
-        customerIdStr,
-        AuditActionEnum.STATUS_CHANGE,
-        'MainOrder',
-        mainOrder._id.toString(),
-        undefined,
-        {
-          status: MainOrderStatusEnum.CONFIRMED,
-          note: 'COD order verified via OTP',
+      if (evalResult.status === 0) {
+        if (evalResult.attempts >= 5) {
+          await this.cancelOrderDueToMaxOtpAttempts(mainOrder);
+          throw new BadRequestException(
+            'تم تجاوز الحد الأقصى للمحاولات (5 محاولات). تم إلغاء الطلب وتحرير المخزون المحجوز',
+          );
+        }
+        throw new BadRequestException(
+          `رمز التحقق غير صحيح، تبقى لك ${5 - evalResult.attempts} محاولات`,
+        );
+      }
+
+      // 3. OTP verified successfully (status === 1) -> Execute Database Transaction
+      await runSafeTransaction(
+        this.connection,
+        async (session) => {
+          const passOptions = session ? [{ session }] : [];
+
+          // Re-verify current order status inside transaction session
+          const currentOrder = await this.mainOrderRepo.getOne(
+            { _id: mainOrder._id },
+            undefined,
+            ...passOptions,
+          );
+          if (
+            !currentOrder ||
+            currentOrder.status !== MainOrderStatusEnum.PENDING_COD_VERIFICATION
+          ) {
+            throw new ConflictException(
+              `Order status is no longer pending verification (current: ${currentOrder?.status})`,
+            );
+          }
+
+          // Fetch all vendor sub-orders
+          const entityOrders = await this.entityOrderRepo.getAll(
+            { mainOrderId: mainOrder._id },
+            undefined,
+            ...passOptions,
+          );
+          if (!entityOrders || entityOrders.length === 0) {
+            throw new ConflictException(
+              `No entity orders found for order ${mainOrder.orderNumber}`,
+            );
+          }
+
+          // Build expected item requirements from entity orders
+          const expectedItemMap = new Map<string, number>();
+          for (const eo of entityOrders) {
+            for (const item of eo.items || []) {
+              const current = expectedItemMap.get(item.sku) || 0;
+              expectedItemMap.set(item.sku, current + item.quantity);
+            }
+          }
+
+          // Dual-Key Atomic Stock Commit: Condition 1 (StockReservation) + Condition 2 (Inventory)
+          if (!this.stockReservationRepo || !this.inventoryRepo) {
+            throw new ConflictException(
+              `Stock reservation and inventory repositories are required to verify order ${mainOrder.orderNumber}`,
+            );
+          }
+
+          const reservations =
+            await this.stockReservationRepo.findActiveByOrderId(
+              mainOrder._id,
+              ...passOptions,
+            );
+
+          if (!reservations || reservations.length === 0) {
+            throw new ConflictException(
+              `No active stock reservations found for order ${mainOrder.orderNumber}`,
+            );
+          }
+
+          // Verify exact 1:1 match between active reservations and order items
+          const reservedItemMap = new Map<string, number>();
+          for (const res of reservations) {
+            const current = reservedItemMap.get(res.sku) || 0;
+            reservedItemMap.set(res.sku, current + res.quantity);
+          }
+
+          if (reservedItemMap.size !== expectedItemMap.size) {
+            throw new ConflictException(
+              `Reservation mismatch for order ${mainOrder.orderNumber}: expected ${expectedItemMap.size} distinct SKUs, found ${reservedItemMap.size}`,
+            );
+          }
+
+          for (const [sku, expectedQty] of expectedItemMap.entries()) {
+            const reservedQty = reservedItemMap.get(sku);
+            if (reservedQty !== expectedQty) {
+              throw new ConflictException(
+                `Reservation quantity mismatch for SKU ${sku}: expected ${expectedQty}, reserved ${reservedQty}`,
+              );
+            }
+          }
+
+          for (const res of reservations) {
+            const commRes =
+              await this.stockReservationRepo.commitReservationAtomic(
+                mainOrder._id,
+                res.sku,
+                ...passOptions,
+              );
+            if (!commRes) {
+              throw new ConflictException(
+                `Failed to commit reservation for SKU ${res.sku}: reservation not in RESERVED state`,
+              );
+            }
+
+            const commStock = await this.inventoryRepo.commitStockAtomic(
+              res.sku,
+              res.quantity,
+              ...passOptions,
+            );
+            if (!commStock) {
+              throw new ConflictException(
+                `Failed to commit stock for SKU ${res.sku}: insufficient reservedStock`,
+              );
+            }
+          }
+
+          // Transition vendor sub-orders to CONFIRMED
+          for (const eo of entityOrders) {
+            await this.entityOrderRepo.updateOne(
+              { _id: eo._id },
+              {
+                status: EntityOrderStatusEnum.CONFIRMED,
+                $push: {
+                  statusHistory: {
+                    status: EntityOrderStatusEnum.CONFIRMED,
+                    updatedAt: new Date(),
+                    note: 'تم تأكيد طلب الدفع عند الاستلام عبر رمز التحقق (OTP) بنجاح',
+                  },
+                },
+              },
+              ...passOptions,
+            );
+          }
+
+          // Transition main order to CONFIRMED conditionally
+          const updatedMain = await this.mainOrderRepo.updateOne(
+            {
+              _id: mainOrder._id,
+              status: MainOrderStatusEnum.PENDING_COD_VERIFICATION,
+            },
+            { status: MainOrderStatusEnum.CONFIRMED },
+            ...passOptions,
+          );
+
+          if (!updatedMain) {
+            throw new ConflictException(
+              `Failed to transition main order ${mainOrder.orderNumber} to CONFIRMED: status was modified concurrently`,
+            );
+          }
         },
-      ),
-    );
+        this.logger,
+      );
 
-    return {
-      success: true,
-      message: 'تم تأكيد طلب الدفع عند الاستلام بنجاح',
-      orderId: mainOrder._id.toString(),
-      orderNumber: mainOrder.orderNumber,
-      status: MainOrderStatusEnum.CONFIRMED,
-    };
+      // 4. On DB Transaction Success: Atomically consume OTP data with ownership verification
+      await this.consumeOtp(orderIdStr, otpInput.trim());
+
+      const entityOrders = await this.entityOrderRepo.getAll({
+        mainOrderId: mainOrder._id,
+      });
+
+      // Emit events to notify sellers and platform
+      const sellerEntityIds = entityOrders.map((eo) =>
+        eo.sellingEntityId.toString(),
+      );
+
+      this.eventEmitter.emit(
+        'order.placed',
+        new OrderPlacedEvent(
+          mainOrder._id.toString(),
+          mainOrder.orderNumber,
+          customerIdStr,
+          mainOrder.totalAmount,
+          sellerEntityIds,
+        ),
+      );
+
+      this.eventEmitter.emit(
+        'order.created',
+        new OrderCreatedEvent(
+          mainOrder._id.toString(),
+          customerIdStr,
+          mainOrder.orderNumber,
+          mainOrder.totalAmount,
+          sellerEntityIds,
+        ),
+      );
+
+      this.eventEmitter.emit(
+        'audit.log',
+        new AuditLogEvent(
+          customerIdStr,
+          AuditActionEnum.STATUS_CHANGE,
+          'MainOrder',
+          mainOrder._id.toString(),
+          undefined,
+          {
+            status: MainOrderStatusEnum.CONFIRMED,
+            note: 'COD order verified via OTP',
+          },
+        ),
+      );
+
+      return {
+        success: true,
+        message: 'تم تأكيد طلب الدفع عند الاستلام بنجاح',
+        orderId: mainOrder._id.toString(),
+        orderNumber: mainOrder.orderNumber,
+        status: MainOrderStatusEnum.CONFIRMED,
+      };
+    } finally {
+      // 5. Release Lock strictly via token verification Lua script (never deletes another worker's lock)
+      // Note: If DB transaction failed, OTP data is NOT cleared, allowing customer to retry with attempts intact.
+      await this.releaseOtpLock(orderIdStr, lockToken);
+    }
   }
 
   async resendCodOtp(
@@ -1569,29 +2407,47 @@ export class OrderService {
     }
 
     const resendLockKey = `cod_otp_resend_lock:${mainOrder._id.toString()}`;
-    const isLocked = await this.cacheManager.get(resendLockKey);
+    let isLocked = false;
+    if (this.redisClient && (this.redisClient.isOpen || typeof this.redisClient.connect === 'function')) {
+      try {
+        if (!this.redisClient.isOpen && typeof this.redisClient.connect === 'function') {
+          await this.redisClient.connect();
+        }
+        const val = await this.redisClient.get(resendLockKey);
+        isLocked = !!val;
+      } catch (err: any) {
+        throw new ServiceUnavailableException(
+          'Distributed cache service (Redis) is unavailable for resend lock check',
+        );
+      }
+    } else if (process.env.NODE_ENV === 'test' && !process.env.REQUIRE_REDIS_FOR_TESTS) {
+      isLocked = !!(await this.cacheManager.get(resendLockKey));
+    } else {
+      throw new ServiceUnavailableException(
+        'Distributed cache service (Redis) is unavailable for resend lock check',
+      );
+    }
+
     if (isLocked) {
       throw new BadRequestException(
         'يرجى الانتظار 60 ثانية قبل طلب إعادة إرسال الرمز مرة أخرى',
       );
     }
 
-    const newOtp = Math.floor(100000 + Math.random() * 900000).toString();
-    const otpKey = `cod_otp:orderId:${mainOrder._id.toString()}`;
+    const newOtp = crypto.randomInt(100000, 1000000).toString();
 
     // Overwrite the old OTP in Redis directly with a fresh 5-minute validity
-    await this.cacheManager.set(
-      otpKey,
-      JSON.stringify({
+    await this.storeCodOtpStrict(
+      mainOrder._id.toString(),
+      {
         otp: newOtp,
         attempts: 0,
         customerId: customerIdStr,
         orderId: mainOrder._id.toString(),
-      }),
-      300 * 1000,
+        issuedAt: Date.now(),
+      },
+      300,
     );
-
-    await this.cacheManager.set(resendLockKey, 'locked', 60 * 1000);
 
     let customerEmail = '';
     let customerName = '';
@@ -1638,7 +2494,7 @@ export class OrderService {
     }
 
     this.logger.log(
-      `[COD OTP GATE] Resent new OTP ${newOtp} for order #${mainOrder.orderNumber} (Email: ${customerEmail})`,
+      `[COD OTP GATE] Resent new OTP for order #${mainOrder.orderNumber} (Email: ${customerEmail})`,
     );
 
     return {
@@ -1676,54 +2532,138 @@ export class OrderService {
       query.customerId = new Types.ObjectId(authenticatedUserId);
     }
 
-    const mainOrder = await this.mainOrderRepo.getOne(query);
-    if (!mainOrder) {
-      throw new NotFoundException('Order not found');
-    }
-
-    // Verify state transition: only orders in PENDING state can be cancelled
     const cancellableStatuses = [
-      'PENDING',
       MainOrderStatusEnum.PENDING_PAYMENT,
       MainOrderStatusEnum.PENDING_COD_VERIFICATION,
     ];
-    if (!cancellableStatuses.includes(mainOrder.status as any)) {
-      throw new BadRequestException(
-        `Cannot cancel order in status ${mainOrder.status}. Only pending orders can be cancelled.`,
-      );
-    }
 
-    // Release stock atomically for all entity order items
-    const entityOrders = await this.entityOrderRepo.getAll({ mainOrderId: mainOrder._id });
-    for (const eo of entityOrders) {
-      for (const item of eo.items) {
-        await this.inventoryRepo.releaseStockAtomic(item.sku, item.quantity);
-      }
-      await this.entityOrderRepo.updateOne(
-        { _id: eo._id },
-        {
-          status: EntityOrderStatusEnum.CANCELLED,
-          $push: {
-            statusHistory: {
-              status: EntityOrderStatusEnum.CANCELLED,
-              updatedAt: new Date(),
-              note: 'Order cancelled by customer',
-            },
+    return await runSafeTransaction(
+      this.connection,
+      async (session) => {
+        const passOptions = session ? [{ session }] : [];
+        const mainOrder = await this.mainOrderRepo.getOne(query, undefined, ...passOptions);
+        if (!mainOrder) {
+          throw new NotFoundException('Order not found');
+        }
+
+        if (!cancellableStatuses.includes(mainOrder.status)) {
+          throw new BadRequestException(
+            `Cannot cancel order ${mainOrder._id.toString()}: status is not eligible for cancellation or already processed`,
+          );
+        }
+
+        // 1. Conditionally transition MainOrder to CANCELLED first to claim cancellation ownership
+        const cancelledMain = await this.mainOrderRepo.updateOne(
+          {
+            _id: mainOrder._id,
+            status: { $in: cancellableStatuses },
           },
-        },
-      );
-    }
+          { status: MainOrderStatusEnum.CANCELLED },
+          ...passOptions,
+        );
 
-    await this.mainOrderRepo.updateOne(
-      { _id: mainOrder._id },
-      { status: MainOrderStatusEnum.CANCELLED },
+        if (!cancelledMain) {
+          throw new BadRequestException(
+            `Cannot cancel order ${mainOrder._id.toString()}: status is not eligible for cancellation or already processed`,
+          );
+        }
+
+        const entityOrders = await this.entityOrderRepo.getAll(
+          { mainOrderId: mainOrder._id },
+          undefined,
+          ...passOptions,
+        );
+
+        // 2. Dual-Key Atomic Stock Release - fail closed, require active stock reservations
+        const reservations = await this.stockReservationRepo.findActiveByOrderId(
+          mainOrder._id,
+          ...passOptions,
+        );
+
+        // Build expected item map from entity orders
+        const expectedItemMap = new Map<string, number>();
+        for (const eo of entityOrders) {
+          for (const item of eo.items || []) {
+            const sku = (item.sku || '').trim();
+            expectedItemMap.set(sku, (expectedItemMap.get(sku) || 0) + Number(item.quantity || 0));
+          }
+        }
+
+        if (reservations.length === 0 && expectedItemMap.size > 0) {
+          throw new ConflictException(
+            `Cannot cancel order: no active stock reservations found for order ${mainOrder._id.toString()}`,
+          );
+        }
+
+        const reservedItemMap = new Map<string, number>();
+        for (const res of reservations) {
+          const sku = res.sku.trim();
+          reservedItemMap.set(sku, (reservedItemMap.get(sku) || 0) + Number(res.quantity || 0));
+        }
+
+        if (reservedItemMap.size !== expectedItemMap.size) {
+          throw new ConflictException(
+            `Stock reservation SKU count mismatch for order ${mainOrder._id.toString()}: expected ${expectedItemMap.size}, found ${reservedItemMap.size}`,
+          );
+        }
+
+        for (const [sku, expectedQty] of expectedItemMap.entries()) {
+          const reservedQty = reservedItemMap.get(sku);
+          if (reservedQty !== expectedQty) {
+            throw new ConflictException(
+              `Stock reservation quantity mismatch for SKU ${sku}: expected ${expectedQty}, reserved ${reservedQty}`,
+            );
+          }
+        }
+
+        for (const res of reservations) {
+          const rel = await this.stockReservationRepo.releaseReservationAtomic(
+            mainOrder._id,
+            res.sku,
+            ...passOptions,
+          );
+          if (!rel) {
+            throw new ConflictException(
+              `Failed to release reservation for SKU ${res.sku}`,
+            );
+          }
+          const relStock = await this.inventoryRepo.releaseStockAtomic(
+            res.sku,
+            res.quantity,
+            ...passOptions,
+          );
+          if (!relStock) {
+            throw new ConflictException(
+              `Failed to release stock for SKU ${res.sku}`,
+            );
+          }
+        }
+
+        for (const eo of entityOrders) {
+          await this.entityOrderRepo.updateOne(
+            { _id: eo._id },
+            {
+              status: EntityOrderStatusEnum.CANCELLED,
+              $push: {
+                statusHistory: {
+                  status: EntityOrderStatusEnum.CANCELLED,
+                  updatedAt: new Date(),
+                  note: 'Order cancelled by customer',
+                },
+              },
+            },
+            ...passOptions,
+          );
+        }
+
+        return {
+          success: true,
+          message: 'Order cancelled successfully',
+          orderId: mainOrder._id,
+        };
+      },
+      this.logger,
     );
-
-    return {
-      success: true,
-      message: 'Order cancelled successfully',
-      orderId: mainOrder._id,
-    };
   }
 
   async cancelOrder(customerIdStr: string, orderIdStr: string, currentUser?: any) {
@@ -1734,5 +2674,204 @@ export class OrderService {
       customerIdStr
     )?.toString();
     return this.cancelMyOrder(orderIdStr, currentUserId, currentUser);
+  }
+
+  /**
+   * Background job worker: Releases expired unconfirmed reservations and cancels stale pending orders.
+   * Grouped per order inside atomic transactions to eliminate split-brain states.
+   */
+  async cleanupExpiredReservations(
+    batchLimit: number = 100,
+  ): Promise<{ releasedCount: number; ordersCancelled: number }> {
+    if (!this.stockReservationRepo) return { releasedCount: 0, ordersCancelled: 0 };
+    const expiredReservations =
+      await this.stockReservationRepo.findExpiredReservations(
+        new Date(),
+        batchLimit,
+      );
+    if (!expiredReservations || expiredReservations.length === 0) {
+      return { releasedCount: 0, ordersCancelled: 0 };
+    }
+
+    // Group expired reservations by orderId to process each order as an atomic transactional unit
+    const reservationsByOrder = new Map<string, typeof expiredReservations>();
+    for (const res of expiredReservations) {
+      const oIdStr = res.orderId.toString();
+      if (!reservationsByOrder.has(oIdStr)) {
+        reservationsByOrder.set(oIdStr, []);
+      }
+      reservationsByOrder.get(oIdStr)!.push(res);
+    }
+
+    let totalReleasedCount = 0;
+    let ordersCancelled = 0;
+
+    const safeStatuses = [
+      MainOrderStatusEnum.CONFIRMED,
+      MainOrderStatusEnum.PAID,
+      'PROCESSING',
+      'COMPLETED',
+    ];
+
+    for (const [orderIdStr] of reservationsByOrder.entries()) {
+      try {
+        const orderResult = await runSafeTransaction(
+          this.connection,
+          async (session) => {
+            const passOptions = session ? [{ session }] : [];
+            const orderId = new Types.ObjectId(orderIdStr);
+
+            const mainOrder = await this.mainOrderRepo.getOne(
+              { _id: orderId },
+              undefined,
+              ...passOptions,
+            );
+            if (!mainOrder) {
+              return { released: 0, cancelled: false };
+            }
+
+            // 1. If order is already CONFIRMED, PAID, PROCESSING, COMPLETED, or CANCELLED: do NOT cancel or release!
+            if (safeStatuses.includes(mainOrder.status as any) || mainOrder.status === MainOrderStatusEnum.CANCELLED) {
+              this.logger.log(
+                `[Expiration Sweep] Skipping order ${orderIdStr}: status is already ${mainOrder.status}`,
+              );
+              return { released: 0, cancelled: false };
+            }
+
+            // 2. Conditionally transition MainOrder to CANCELLED first to claim cancellation ownership
+            const cancelledMain = await this.mainOrderRepo.updateOne(
+              {
+                _id: orderId,
+                status: {
+                  $in: [
+                    MainOrderStatusEnum.PENDING_PAYMENT,
+                    MainOrderStatusEnum.PENDING_COD_VERIFICATION,
+                  ],
+                },
+              },
+              { status: MainOrderStatusEnum.CANCELLED },
+              ...passOptions,
+            );
+
+            if (!cancelledMain) {
+              this.logger.warn(
+                `[Expiration Sweep] Order ${orderIdStr} was not in an allowable pending state during cancellation update`,
+              );
+              throw new ConflictException(
+                `[Expiration Sweep] Conditional cancellation update failed for order ${orderIdStr}: status is not pending`,
+              );
+            }
+
+            // 3. Fetch entity orders and validate reservation set completeness
+            const entityOrders = await this.entityOrderRepo.getAll(
+              { mainOrderId: orderId },
+              undefined,
+              ...passOptions,
+            );
+
+            const allActiveReservations =
+              await this.stockReservationRepo.findActiveByOrderId(
+                orderId,
+                ...passOptions,
+              );
+
+            const expectedItemMap = new Map<string, number>();
+            for (const eo of entityOrders) {
+              for (const item of eo.items || []) {
+                const sku = (item.sku || '').trim();
+                expectedItemMap.set(sku, (expectedItemMap.get(sku) || 0) + Number(item.quantity || 0));
+              }
+            }
+
+            if (allActiveReservations.length === 0 && expectedItemMap.size > 0) {
+              throw new ConflictException(
+                `[Expiration Sweep] Incomplete reservation data: no active stock reservations found for order ${orderIdStr}`,
+              );
+            }
+
+            const reservedItemMap = new Map<string, number>();
+            for (const res of allActiveReservations) {
+              const sku = res.sku.trim();
+              reservedItemMap.set(sku, (reservedItemMap.get(sku) || 0) + Number(res.quantity || 0));
+            }
+
+            if (reservedItemMap.size !== expectedItemMap.size) {
+              throw new ConflictException(
+                `[Expiration Sweep] Inconsistent reservation data: SKU count mismatch for order ${orderIdStr}: expected ${expectedItemMap.size}, found ${reservedItemMap.size}`,
+              );
+            }
+
+            for (const [sku, expectedQty] of expectedItemMap.entries()) {
+              const reservedQty = reservedItemMap.get(sku);
+              if (reservedQty !== expectedQty) {
+                throw new ConflictException(
+                  `[Expiration Sweep] Inconsistent reservation data: quantity mismatch for SKU ${sku}: expected ${expectedQty}, reserved ${reservedQty}`,
+                );
+              }
+            }
+
+            // 4. Release all active reservations and corresponding inventory atomically
+            let releasedForOrder = 0;
+            for (const res of allActiveReservations) {
+              const relRes =
+                await this.stockReservationRepo.releaseReservationAtomic(
+                  orderId,
+                  res.sku,
+                  ...passOptions,
+                );
+              if (!relRes) {
+                throw new ConflictException(
+                  `Failed to release reservation for SKU ${res.sku} during expiration cleanup`,
+                );
+              }
+
+              const relStock = await this.inventoryRepo.releaseStockAtomic(
+                res.sku,
+                res.quantity,
+                ...passOptions,
+              );
+              if (!relStock) {
+                throw new ConflictException(
+                  `Failed to release stock for SKU ${res.sku} during expiration cleanup`,
+                );
+              }
+              releasedForOrder++;
+            }
+
+            // 5. Atomically transition entity orders to CANCELLED
+            for (const eo of entityOrders) {
+              await this.entityOrderRepo.updateOne(
+                { _id: eo._id },
+                {
+                  status: EntityOrderStatusEnum.CANCELLED,
+                  $push: {
+                    statusHistory: {
+                      status: EntityOrderStatusEnum.CANCELLED,
+                      updatedAt: new Date(),
+                      note: 'Order cancelled due to stock reservation expiration (sweep)',
+                    },
+                  },
+                },
+                ...passOptions,
+              );
+            }
+
+            return { released: releasedForOrder, cancelled: true };
+          },
+          this.logger,
+        );
+
+        totalReleasedCount += orderResult.released;
+        if (orderResult.cancelled) {
+          ordersCancelled++;
+        }
+      } catch (err: any) {
+        this.logger.error(
+          `[Expiration Sweep] Failed to process order ${orderIdStr}: ${err.message}`,
+        );
+      }
+    }
+
+    return { releasedCount: totalReleasedCount, ordersCancelled };
   }
 }

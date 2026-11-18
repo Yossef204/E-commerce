@@ -16,8 +16,17 @@ export class MainOrder {
   })
   customerId: Types.ObjectId;
 
-  @Prop({ type: String, required: true, unique: true, index: true })
+  @Prop({ type: String, required: true, unique: true })
   orderNumber: string;
+
+  @Prop({ type: Number, default: 0, min: 0 })
+  subtotal: number;
+
+  @Prop({ type: Number, default: 0, min: 0 })
+  shippingFee: number;
+
+  @Prop({ type: Number, default: 0, min: 0 })
+  tax: number;
 
   @Prop({ type: Number, required: true, min: 0 })
   totalAmount: number;
@@ -42,7 +51,7 @@ export class MainOrder {
   })
   status: MainOrderStatusEnum;
 
-  @Prop({ type: String, required: true, unique: true, index: true })
+  @Prop({ type: String, required: true, trim: true })
   idempotencyKey: string;
 
   @Prop({ type: String, required: true })
@@ -51,5 +60,9 @@ export class MainOrder {
 
 export const MainOrderSchema = SchemaFactory.createForClass(MainOrder);
 
-// Compound index
+// Compound indexes
 MainOrderSchema.index({ customerId: 1, createdAt: -1 });
+MainOrderSchema.index(
+  { customerId: 1, idempotencyKey: 1 },
+  { unique: true, name: 'uniq_customer_idempotency' },
+);

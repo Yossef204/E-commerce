@@ -146,6 +146,7 @@ export const CheckoutPage: React.FC = () => {
       idempotencyKey,
       couponCode: couponCode.trim() ? couponCode.trim().toUpperCase() : undefined,
       paymentMethod,
+      shippingFee,
       walletNumber: paymentMethod === 'WALLET' ? walletNumber.trim() : undefined,
       transferReference:
         paymentMethod === 'WALLET'
@@ -188,7 +189,7 @@ export const CheckoutPage: React.FC = () => {
         const orderId =
           confirmedOrder?._id || confirmedOrder?.id || data.orderId;
         const orderNumber = confirmedOrder?.orderNumber || orderId;
-        const finalAmount = confirmedOrder?.totalAmount || getTotalPrice();
+        const finalAmount = confirmedOrder?.totalAmount || finalTotal;
 
         setPaymobModalData({
           orderId: orderNumber,

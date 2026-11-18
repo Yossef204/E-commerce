@@ -67,6 +67,12 @@ export class SellingEntity {
   @Prop({ type: String, default: null })
   rejectionReason?: string;
 
+  @Prop({ type: Boolean, default: false })
+  isVerified?: boolean;
+
+  @Prop({ type: Date, default: null })
+  verifiedAt?: Date | null;
+
   @Prop({ type: Number, default: 10, min: 0, max: 100 })
   commissionPercentage: number;
 

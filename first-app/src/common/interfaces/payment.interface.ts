@@ -4,6 +4,42 @@ import { PaymentStatusEnum } from '../enums/payment-status.enum';
 import { EscrowStatusEnum } from '../enums/escrow-status.enum';
 import { PayoutStatusEnum } from '../enums/payout-status.enum';
 
+export interface IDuplicateCapture {
+  providerTransactionId: string;
+  amountCents: number;
+  currency: string;
+  capturedAt: Date;
+  refundStatus:
+    | 'REQUIRES_REFUND'
+    | 'CLAIMED'
+    | 'DISPATCHING'
+    | 'DISPATCHING_LOCKED'
+    | 'REFUND_PENDING'
+    | 'REFUNDED'
+    | 'REFUND_FAILED'
+    | 'MANUAL_REVIEW_REQUIRED'
+    | 'RECONCILIATION_REQUIRED'
+    | 'UNKNOWN';
+  providerRefundId?: string;
+  refundedAt?: Date;
+  dispatchedAt?: Date;
+  refundAttempts?: number;
+  claimOwner?: string;
+  claimExpiresAt?: Date;
+  refundFencingToken?: number;
+  refundHistory?: Array<{
+    attempt: number;
+    timestamp: Date;
+    status: string;
+    error?: string;
+  }>;
+  lastAttemptAt?: Date;
+  lastError?: string;
+  reason?: string;
+  rawRefundResponse?: Record<string, any>;
+  reconciliationEvidence?: Record<string, any>;
+}
+
 export interface IPayment {
   _id?: Types.ObjectId;
   mainOrderId: Types.ObjectId;
@@ -13,7 +49,12 @@ export interface IPayment {
   paymentMethod: PaymentMethodEnum;
   status: PaymentStatusEnum;
   transactionId: string;
+  providerOrderId?: string;
+  providerTransactionId?: string;
+  activeAttemptId?: string;
   idempotencyKey: string;
+  duplicateCaptures?: IDuplicateCapture[];
+  providerMetadata?: Record<string, any>;
   createdAt?: Date;
   updatedAt?: Date;
 }

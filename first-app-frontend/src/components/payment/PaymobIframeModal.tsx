@@ -1,8 +1,9 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   X,
   CreditCard,
   Lock,
+  Clock,
   ShieldCheck,
   CheckCircle2,
   AlertCircle,
@@ -15,6 +16,11 @@ import {
   ChevronUp,
 } from 'lucide-react';
 import { apiClient } from '../../api/client';
+import {
+  validatePaymentCompletedMessage,
+  getTrustedPaymentOrigins,
+  isAllowedOrigin,
+} from '../../utils/payment-message.validator';
 
 export interface PaymobBillingData {
   firstName?: string;
@@ -54,10 +60,14 @@ export const PaymobIframeModal: React.FC<PaymobIframeModalProps> = ({
   const [iframeLoading, setIframeLoading] = useState<boolean>(true);
   const [iframeUrl, setIframeUrl] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [paymentOutcome, setPaymentOutcome] = useState<'SUCCESS' | 'FAILED' | null>(null);
+  const [paymentOutcome, setPaymentOutcome] = useState<
+    'SUCCESS' | 'FAILED' | 'VERIFYING' | 'PENDING' | null
+  >(null);
   const [outcomeData, setOutcomeData] = useState<any>(null);
+  const [activeAttemptId, setActiveAttemptId] = useState<string | null>(null);
   const [showTestCards, setShowTestCards] = useState<boolean>(true);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const iframeRef = useRef<HTMLIFrameElement>(null);
 
   // Test Card Details for Sandbox / Evaluation
   const testCard = {
@@ -111,6 +121,10 @@ export const PaymobIframeModal: React.FC<PaymobIframeModalProps> = ({
         throw new Error('لم يتم استلام رابط إطار الدفع من الخادم');
       }
 
+      if (data?.attemptId) {
+        setActiveAttemptId(data.attemptId);
+      }
+
       setIframeUrl(data.iframeUrl);
     } catch (err: any) {
       const msg =
@@ -138,33 +152,133 @@ export const PaymobIframeModal: React.FC<PaymobIframeModalProps> = ({
   }, [isOpen, initiateSession]);
 
   /**
-   * Listen for postMessage from Paymob redirect/callback inside the iframe
+   * Listen for postMessage from Paymob redirect/callback inside the iframe (SEC-05)
+   * Strictly validates event.origin, event.source, payload schema, and checkout context.
    */
   useEffect(() => {
-    const handleMessage = (event: MessageEvent) => {
-      // Security: Paymob postMessage handling
-      if (!event.data || typeof event.data !== 'object') return;
+    let redirectTimer: ReturnType<typeof setTimeout> | null = null;
 
-      if (event.data.type === 'PAYMOB_PAYMENT_COMPLETED') {
-        const { success, transactionId, orderIdentifier } = event.data;
-        if (success) {
-          setPaymentOutcome('SUCCESS');
-          setOutcomeData(event.data);
-          onSuccess?.({
-            transactionId,
-            orderIdentifier: orderIdentifier || orderId,
-            raw: event.data,
-          });
-        } else {
-          setPaymentOutcome('FAILED');
-          setOutcomeData(event.data);
-        }
+    const handleMessage = (event: MessageEvent) => {
+      // 1. Source Window Validation: Must originate strictly from our expected iframe
+      if (!iframeRef.current || event.source !== iframeRef.current.contentWindow) {
+        return;
+      }
+
+      // 2. Strict Origin Validation: Must match configured trusted callback-page origin(s)
+      const trustedOrigins = getTrustedPaymentOrigins();
+      if (!isAllowedOrigin(event.origin, trustedOrigins)) {
+        console.warn(`[SEC-05] Blocked postMessage from untrusted origin: ${event.origin}`);
+        return;
+      }
+
+      // 3. Strict Runtime Message Schema Validation
+      const validation = validatePaymentCompletedMessage(event.data);
+      if (!validation.valid || !validation.message) {
+        console.warn(`[SEC-05] Blocked invalid postMessage payload: ${validation.reason}`);
+        return;
+      }
+
+      const message = validation.message;
+
+      // 4. Context Correlation Check: Assert message belongs to the current checkout context
+      const expectedOrderId = String(orderId || '').trim();
+      if (expectedOrderId && message.orderIdentifier !== expectedOrderId) {
+        console.warn(
+          `[SEC-05] Blocked postMessage for mismatched order: expected "${expectedOrderId}", received "${message.orderIdentifier}"`,
+        );
+        return;
+      }
+
+      // 5. Active Attempt Correlation: Reject stale, mismatched, or missing attempt identifiers
+      if (activeAttemptId && message.attemptId !== activeAttemptId) {
+        console.warn(
+          `[SEC-05] Blocked postMessage for stale/mismatched attempt: active "${activeAttemptId}", received "${message.attemptId}"`,
+        );
+        return;
+      }
+
+      setIframeLoading(false);
+
+      if (message.success !== false) {
+        // SEC-03 & SEC-05: Redirect/postMessage is strictly non-authoritative hint.
+        // Switch to VERIFYING and poll the backend authoritative status endpoint.
+        setPaymentOutcome('VERIFYING');
+        setOutcomeData({
+          orderId: message.orderIdentifier,
+          attemptId: message.attemptId,
+          raw: event.data,
+        });
+
+        const targetId = message.orderIdentifier || expectedOrderId;
+        const currentAttemptId = activeAttemptId || message.attemptId;
+        let attempts = 0;
+        const maxAttempts = 8;
+
+        const pollAuthoritativeStatus = async () => {
+          try {
+            const statusUrl = currentAttemptId
+              ? `/payments/status/${targetId}?attemptId=${encodeURIComponent(currentAttemptId)}`
+              : `/payments/status/${targetId}`;
+            const res = await apiClient.get(statusUrl);
+            const statusData = res.data?.data || res.data;
+
+            if (
+              statusData?.isPaid ||
+              statusData?.paymentStatus === 'CAPTURED' ||
+              statusData?.orderStatus === 'PAID'
+            ) {
+              setPaymentOutcome('SUCCESS');
+              redirectTimer = setTimeout(() => {
+                onSuccess?.({
+                  transactionId: statusData?.attemptId || message.attemptId,
+                  orderIdentifier: message.orderIdentifier,
+                  raw: event.data,
+                });
+              }, 2000);
+              return;
+            }
+
+            if (statusData?.paymentStatus === 'FAILED') {
+              setPaymentOutcome('FAILED');
+              onError?.(statusData);
+              return;
+            }
+
+            attempts++;
+            if (attempts < maxAttempts) {
+              redirectTimer = setTimeout(pollAuthoritativeStatus, 1500);
+            } else {
+              // If webhook is delayed, show safe pending state without assuming capture
+              setPaymentOutcome('PENDING');
+            }
+          } catch (err) {
+            attempts++;
+            if (attempts < maxAttempts) {
+              redirectTimer = setTimeout(pollAuthoritativeStatus, 1500);
+            } else {
+              setPaymentOutcome('PENDING');
+            }
+          }
+        };
+
+        pollAuthoritativeStatus();
+      } else {
+        setPaymentOutcome('FAILED');
+        setOutcomeData({
+          orderId: message.orderIdentifier,
+          attemptId: message.attemptId,
+          raw: event.data,
+        });
+        onError?.(event.data);
       }
     };
 
     window.addEventListener('message', handleMessage);
-    return () => window.removeEventListener('message', handleMessage);
-  }, [onSuccess, orderId]);
+    return () => {
+      window.removeEventListener('message', handleMessage);
+      if (redirectTimer) clearTimeout(redirectTimer);
+    };
+  }, [onSuccess, onError, orderId]);
 
   if (!isOpen) return null;
 
@@ -390,12 +504,21 @@ export const PaymobIframeModal: React.FC<PaymobIframeModalProps> = ({
                     رقم المعاملة: {outcomeData.transactionId}
                   </div>
                 )}
-                <button
-                  onClick={onClose}
-                  className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-semibold text-sm transition shadow-sm"
-                >
-                  إتمام ومتابعة الطلب
-                </button>
+                <div className="flex flex-col sm:flex-row items-center gap-3">
+                  <button
+                    onClick={() => {
+                      onSuccess?.({
+                        transactionId: outcomeData?.transactionId,
+                        orderIdentifier: outcomeData?.orderId || orderId,
+                        raw: outcomeData?.raw,
+                      });
+                      onClose();
+                    }}
+                    className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-semibold text-sm transition shadow-sm cursor-pointer"
+                  >
+                    عرض تفاصيل الطلب الآن
+                  </button>
+                </div>
               </div>
             )}
 
@@ -428,6 +551,54 @@ export const PaymobIframeModal: React.FC<PaymobIframeModalProps> = ({
               </div>
             )}
 
+            {/* 5. Verifying State Overlay (SEC-03: Authoritative Polling) */}
+            {paymentOutcome === 'VERIFYING' && (
+              <div className="absolute inset-0 bg-white z-20 flex flex-col items-center justify-center p-8 text-center animate-in zoom-in-95 duration-200">
+                <div className="w-16 h-16 rounded-full bg-blue-50 text-blue-600 flex items-center justify-center mb-4">
+                  <Loader2 className="w-10 h-10 animate-spin text-blue-600" />
+                </div>
+                <h3 className="text-xl font-bold text-gray-900 mb-1">
+                  جارٍ التحقق من تأكيد الدفع...
+                </h3>
+                <p className="text-sm text-gray-500 max-w-sm mb-4">
+                  تم استلام تأكيد المعاملة من البنك، جاري التحقق من الاعتماد المالي النهائي عبر الخادم لتأكيد طلبك بأمان.
+                </p>
+                {outcomeData?.transactionId && (
+                  <div className="px-4 py-2 bg-gray-50 border border-gray-200 rounded-lg font-mono text-xs text-gray-700">
+                    رقم المعاملة: {outcomeData.transactionId}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* 6. Pending / Awaiting Webhook Overlay (SEC-03 Safe Fallback) */}
+            {paymentOutcome === 'PENDING' && (
+              <div className="absolute inset-0 bg-white z-20 flex flex-col items-center justify-center p-8 text-center animate-in zoom-in-95 duration-200">
+                <div className="w-16 h-16 rounded-full bg-amber-100 text-amber-600 flex items-center justify-center mb-4">
+                  <Clock className="w-10 h-10 text-amber-600" />
+                </div>
+                <h3 className="text-xl font-bold text-gray-900 mb-1">
+                  الدفعة قيد المراجعة والتأكيد
+                </h3>
+                <p className="text-sm text-gray-500 max-w-sm mb-6">
+                  تم استلام معاملتك بنجاح وهي قيد التأكيد النهائي من قِبل البنك. يمكنك متابعة حالة طلبك من خلال قائمة طلباتك.
+                </p>
+                <button
+                  onClick={() => {
+                    onSuccess?.({
+                      transactionId: outcomeData?.transactionId,
+                      orderIdentifier: outcomeData?.orderId || orderId,
+                      raw: outcomeData?.raw,
+                    });
+                    onClose();
+                  }}
+                  className="px-6 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-semibold text-sm transition shadow-sm cursor-pointer"
+                >
+                  الانتقال إلى تفاصيل الطلب
+                </button>
+              </div>
+            )}
+
             {/* 5. Live Paymob iFrame */}
             {iframeUrl && !loading && !errorMsg && (
               <div className="relative w-full h-full min-h-[580px]">
@@ -440,6 +611,7 @@ export const PaymobIframeModal: React.FC<PaymobIframeModalProps> = ({
                   </div>
                 )}
                 <iframe
+                  ref={iframeRef}
                   src={iframeUrl}
                   title="Paymob Payment Gateway"
                   className="w-full h-full min-h-[580px] border-0 rounded-xl bg-white"

@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { PaymentMethod } from '../enums/payment-method.enum';
 import { PaymentProvider } from '../enums/payment-provider.enum';
 import {
@@ -20,15 +21,17 @@ export class CardPaymentStrategy implements IPaymentStrategy {
     private readonly paymobProvider: PaymobPaymentStrategy,
     private readonly stripeProvider: StripePaymentStrategy,
     private readonly mockProvider: MockPaymentStrategy,
+    private readonly configService: ConfigService,
   ) {}
 
   /**
-   * Determine the underlying payment provider dynamically via ENV configuration.
+   * Determine the underlying payment provider dynamically via configuration.
    * Defaults to PAYMOB for Egyptian market, or STRIPE / MOCK based on configuration.
    */
   private getActiveProvider(): IPaymentStrategy {
     const configuredProvider = (
-      process.env.CARD_PAYMENT_PROVIDER || PaymentProvider.PAYMOB
+      this.configService.get<string>('CARD_PAYMENT_PROVIDER') ||
+      PaymentProvider.PAYMOB
     ).toUpperCase();
 
     switch (configuredProvider) {

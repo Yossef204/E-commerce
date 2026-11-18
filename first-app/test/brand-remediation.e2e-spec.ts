@@ -171,21 +171,24 @@ describe('Brand Remediation E2E Verification', () => {
       }),
     };
 
+    const countDocumentsImpl = jest.fn().mockImplementation(async (filter: any) => {
+      let count = 0;
+      for (const p of productsDb.values()) {
+        if (
+          filter.brandId &&
+          p.brandId?.toString() === filter.brandId.toString() &&
+          (!filter.isDeleted?.$ne || !p.isDeleted)
+        ) {
+          count++;
+        }
+      }
+      return count;
+    });
+
     const mockProductRepo = {
+      countDocuments: countDocumentsImpl,
       model: {
-        countDocuments: jest.fn().mockImplementation(async (filter: any) => {
-          let count = 0;
-          for (const p of productsDb.values()) {
-            if (
-              filter.brandId &&
-              p.brandId?.toString() === filter.brandId.toString() &&
-              (!filter.isDeleted?.$ne || !p.isDeleted)
-            ) {
-              count++;
-            }
-          }
-          return count;
-        }),
+        countDocuments: countDocumentsImpl,
       },
       create: jest.fn().mockImplementation(async (data: any) => {
         const doc = { _id: new Types.ObjectId(), ...data };
@@ -395,17 +398,39 @@ describe('Brand Remediation E2E Verification', () => {
       expect(updated.slug).toBe('puma-updated');
     });
 
-    it('should prevent deletion of brand when active products are linked', async () => {
-      // Link a product to this brand
+    it('D07: should prevent deletion of brand when active products are linked (409 Conflict)', async () => {
+      // Link an active product to this brand
       productsDb.set('prod_linked_1', {
         _id: new Types.ObjectId(),
         title: 'Puma Running Shoes',
         brandId: new Types.ObjectId(testBrandId),
+        isActive: true,
+        approvalStatus: 'APPROVED',
         isDeleted: false,
       });
 
       await expect(brandController.remove(testBrandId)).rejects.toThrow(
-        ConflictException,
+        new ConflictException(
+          'Cannot delete brand because it is currently linked to existing products. Reassign or remove all products first.',
+        ),
+      );
+    });
+
+    it('D08: should prevent deletion of brand when inactive/draft products are linked (409 Conflict)', async () => {
+      // Switch product to inactive / draft
+      productsDb.set('prod_linked_1', {
+        _id: new Types.ObjectId(),
+        title: 'Puma Draft Shoes',
+        brandId: new Types.ObjectId(testBrandId),
+        isActive: false,
+        approvalStatus: 'DRAFT',
+        isDeleted: false,
+      });
+
+      await expect(brandController.remove(testBrandId)).rejects.toThrow(
+        new ConflictException(
+          'Cannot delete brand because it is currently linked to existing products. Reassign or remove all products first.',
+        ),
       );
     });
 

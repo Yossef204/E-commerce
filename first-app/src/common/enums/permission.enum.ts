@@ -90,5 +90,8 @@ export enum Permission {
   SETTINGS_MANAGE = 'settings.manage',
   AUDIT_LOG_READ = 'audit_log.read',
   FILE_UPLOAD = 'file.upload',
+  VERIFICATION_DOCUMENT_READ = 'verification_document.read',
+  VERIFICATION_DOCUMENT_UPLOAD = 'verification_document.upload',
+  VERIFICATION_DOCUMENT_REVIEW = 'verification_document.review',
   PLATFORM_SUPER_ADMIN = 'platform.super_admin',
 }

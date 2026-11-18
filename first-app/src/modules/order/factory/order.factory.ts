@@ -35,11 +35,17 @@ export class OrderFactory {
     discountAmount: number = 0,
     couponId?: Types.ObjectId | null,
     couponCode?: string | null,
+    subtotal: number = 0,
+    shippingFee: number = 0,
+    tax: number = 0,
   ): MainOrder {
     const mainOrder = new MainOrder();
     mainOrder._id = new Types.ObjectId();
     mainOrder.customerId = customerId;
     mainOrder.orderNumber = this.generateOrderNumber();
+    mainOrder.subtotal = subtotal;
+    mainOrder.shippingFee = shippingFee;
+    mainOrder.tax = tax;
     mainOrder.totalAmount = totalAmount;
     mainOrder.discountAmount = discountAmount;
     mainOrder.couponId = couponId || null;

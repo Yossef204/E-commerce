@@ -18,6 +18,7 @@ import { Permission } from '../../common/enums/permission.enum';
 import { Public } from '../../common/decorators/public.decorator';
 import { Auditable } from '../../common/decorators/auditable.decorator';
 import { AuditActionEnum } from '../../common/enums/audit-action.enum';
+import { ParseObjectIdPipe } from '../../common/pipes/parse-object-id.pipe';
 
 @ApiTags('Reviews')
 @Controller('reviews')
@@ -51,7 +52,7 @@ export class ReviewController {
   @ApiResponse({ status: HttpStatus.OK, description: 'Eligibility status returned' })
   async checkEligibility(
     @Req() req: any,
-    @Param('productId') productId: string,
+    @Param('productId', ParseObjectIdPipe) productId: string,
   ) {
     const customerId = req.user?.id || req.user?.sub || req.user?._id;
     return this.reviewService.checkEligibility(customerId, productId);
@@ -68,7 +69,7 @@ export class ReviewController {
   @ApiQuery({ name: 'limit', required: false, description: 'Limit' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Product reviews list' })
   async getProductReviews(
-    @Param('productId') productId: string,
+    @Param('productId', ParseObjectIdPipe) productId: string,
     @Query('page') page: string = '1',
     @Query('limit') limit: string = '10',
   ) {

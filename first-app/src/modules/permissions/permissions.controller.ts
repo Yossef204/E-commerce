@@ -23,6 +23,7 @@ import { PermissionsService } from './permissions.service';
 import { CreatePermissionDto } from './dto/create-permission.dto';
 import { UpdatePermissionDto } from './dto/update-permission.dto';
 import { AuthenticationGuard } from '../../common/guards/authentication.guard';
+import { ParseObjectIdPipe } from '../../common/pipes/parse-object-id.pipe';
 import { permissions } from '../../common/decorators/permissions.decorator';
 import { PermissionEnum } from '../../common/enums/permissions.enum';
 
@@ -43,9 +44,11 @@ export class PermissionsController {
   @ApiResponse({ status: HttpStatus.CREATED, description: 'Permission created' })
   create(
     @Body() createPermissionDto: CreatePermissionDto,
-    @Request() req: any,
+    @Request() req?: any,
   ) {
-    return this.permissionsService.create(createPermissionDto, req?.user);
+    return req?.user !== undefined
+      ? this.permissionsService.create(createPermissionDto, req.user)
+      : this.permissionsService.create(createPermissionDto);
   }
 
   @permissions(PermissionEnum.USER_MANAGE)
@@ -67,7 +70,7 @@ export class PermissionsController {
   })
   @ApiParam({ name: 'userId', description: 'User MongoDB ObjectId' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Effective user permissions returned' })
-  findByUserId(@Param('userId') userId: string) {
+  findByUserId(@Param('userId', ParseObjectIdPipe) userId: string) {
     return this.permissionsService.findByUserId(userId);
   }
 
@@ -76,7 +79,7 @@ export class PermissionsController {
   @ApiOperation({ summary: 'Get permission rule by ID' })
   @ApiParam({ name: 'id', description: 'Permission ID' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Permission details' })
-  findOne(@Param('id') id: string) {
+  findOne(@Param('id', ParseObjectIdPipe) id: string) {
     return this.permissionsService.findOne(id);
   }
 
@@ -89,11 +92,13 @@ export class PermissionsController {
   @ApiParam({ name: 'id', description: 'Permission ID' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Permission updated successfully' })
   update(
-    @Param('id') id: string,
+    @Param('id', ParseObjectIdPipe) id: string,
     @Body() updatePermissionDto: UpdatePermissionDto,
-    @Request() req: any,
+    @Request() req?: any,
   ) {
-    return this.permissionsService.update(id, updatePermissionDto, req?.user);
+    return req?.user !== undefined
+      ? this.permissionsService.update(id, updatePermissionDto, req.user)
+      : this.permissionsService.update(id, updatePermissionDto);
   }
 
   @permissions(PermissionEnum.USER_MANAGE)
@@ -101,7 +106,9 @@ export class PermissionsController {
   @ApiOperation({ summary: 'Delete permission rule' })
   @ApiParam({ name: 'id', description: 'Permission ID' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Permission deleted' })
-  remove(@Param('id') id: string, @Request() req: any) {
-    return this.permissionsService.remove(id, req?.user);
+  remove(@Param('id', ParseObjectIdPipe) id: string, @Request() req?: any) {
+    return req?.user !== undefined
+      ? this.permissionsService.remove(id, req.user)
+      : this.permissionsService.remove(id);
   }
 }

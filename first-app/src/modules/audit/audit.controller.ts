@@ -4,6 +4,7 @@ import { AuditService } from './audit.service';
 import { AuthenticationGuard } from '../../common/guards/authentication.guard';
 import { permissions } from '../../common/decorators/permissions.decorator';
 import { Permission } from '../../common/enums/permission.enum';
+import { ParseObjectIdPipe } from '../../common/pipes/parse-object-id.pipe';
 
 @ApiTags('Audit Logs')
 @ApiBearerAuth('JWT-auth')
@@ -30,7 +31,7 @@ export class AuditController {
   @ApiOperation({ summary: 'Get audit logs triggered by a specific actor' })
   @ApiParam({ name: 'actorId', description: 'Actor User ID' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Audit logs retrieved' })
-  public async getLogsByActor(@Param('actorId') actorId: string) {
+  public async getLogsByActor(@Param('actorId', ParseObjectIdPipe) actorId: string) {
     return this.auditService.getAuditLogsByActor(actorId);
   }
 }

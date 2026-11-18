@@ -102,3 +102,11 @@ LedgerEntrySchema.index({ sellingEntityId: 1, status: 1, createdAt: -1 });
 LedgerEntrySchema.index({ sellingEntityId: 1, account: 1 });
 LedgerEntrySchema.index({ entityOrderId: 1 });
 LedgerEntrySchema.index({ orderId: 1 });
+// COMPOUND UNIQUE FINANCIAL IDEMPOTENCY CONSTRAINT (SEC-04 Hardening):
+// Prevents duplicate credits/debits for the same operation on a specific account/entity,
+// while correctly permitting distinct legitimate entries (e.g. multi-vendor sub-orders,
+// commission debits, escrow credits) for the same provider transaction.
+LedgerEntrySchema.index(
+  { reference: 1, sellingEntityId: 1, account: 1, type: 1 },
+  { unique: true, sparse: true },
+);

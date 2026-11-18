@@ -286,13 +286,19 @@ export class BrandService {
     }
 
     if (this.productRepo) {
-      const productCount = await this.productRepo.model.countDocuments({
-        brandId: new Types.ObjectId(id),
-        isDeleted: { $ne: true },
-      });
+      const productCount =
+        typeof this.productRepo.countDocuments === 'function'
+          ? await this.productRepo.countDocuments({
+              brandId: brand._id,
+              isDeleted: { $ne: true },
+            })
+          : await (this.productRepo as any).model?.countDocuments({
+              brandId: brand._id,
+              isDeleted: { $ne: true },
+            });
       if (productCount > 0) {
         throw new ConflictException(
-          `Cannot delete brand because it is associated with ${productCount} existing product(s)`,
+          'Cannot delete brand because it is currently linked to existing products. Reassign or remove all products first.',
         );
       }
     }

@@ -10,11 +10,13 @@ import { ExecutionContext } from '@nestjs/common/interfaces/features/execution-c
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { Reflector } from '@nestjs/core';
-import { CACHE_MANAGER } from '@nestjs/cache-manager';
-import type { Cache } from 'cache-manager';
 import { InjectConnection } from '@nestjs/mongoose';
 import { Connection, Types } from 'mongoose';
 import { GqlExecutionContext } from '@nestjs/graphql';
+import {
+  CACHE_SERVICE,
+  ICache,
+} from '../../shared/cache/interfaces/cache-service.interface';
 import {
   parseAndValidateTokenVersion,
   syncTokenVersionToCache,
@@ -22,13 +24,15 @@ import {
 } from '../utils/token-version.util';
 import { IS_PUBLIC } from '../decorators/public.decorator';
 
+export const AUTHENTICATED_REQUEST_SYMBOL = Symbol('AUTHENTICATED_REQUEST_VERIFIED');
+
 @Injectable()
 export class AuthenticationGuard implements CanActivate {
   constructor(
     private readonly jwtService: JwtService,
     private readonly reflector: Reflector,
     private readonly configService: ConfigService,
-    @Optional() @Inject(CACHE_MANAGER) private readonly cacheManager?: Cache,
+    @Optional() @Inject(CACHE_SERVICE) private readonly cacheService?: ICache,
     @Optional() @InjectConnection() private readonly connection?: Connection,
   ) {}
 
@@ -41,17 +45,18 @@ export class AuthenticationGuard implements CanActivate {
       return true;
     }
 
-    let req = context.switchToHttp().getRequest();
-    if (!req) {
-      try {
-        const gqlContext = GqlExecutionContext.create(context);
-        req = gqlContext.getContext()?.req;
-      } catch {
-        // Not a GraphQL context
-      }
+    let req: any;
+    if (typeof context.getType === 'function' && context.getType<string>() === 'graphql') {
+      const gqlContext = GqlExecutionContext.create(context);
+      req = gqlContext.getContext()?.req;
+    } else {
+      req = context.switchToHttp().getRequest();
     }
 
-    if (req?.user && (req.user.id || req.user.sub)) {
+    // Only allow bypass if AuthenticationGuard ITSELF has already performed complete cryptographic,
+    // revocation, and status verification in the exact same request lifecycle (e.g. global + controller guard).
+    // An untrusted pre-populated req.user cannot forge the internal Symbol.
+    if (req && req[AUTHENTICATED_REQUEST_SYMBOL] === true && (req.user?.id || req.user?.sub)) {
       return true;
     }
 
@@ -70,8 +75,13 @@ export class AuthenticationGuard implements CanActivate {
       this.configService.get<string>('JWT_SECRET') ||
       jwtConfig?.accessSecret ||
       this.configService.get<string>('jwt.accessSecret') ||
-      process.env.ACCESS_TOKEN_SECRET ||
-      'default_jwt_secret_fallback';
+      process.env.ACCESS_TOKEN_SECRET;
+
+    if (!accessSecret || typeof accessSecret !== 'string' || accessSecret.trim() === '') {
+      throw new UnauthorizedException(
+        'Authentication service is misconfigured: missing JWT secret',
+      );
+    }
 
     try {
       const decoded: any = await this.jwtService.verifyAsync(token, {
@@ -83,15 +93,21 @@ export class AuthenticationGuard implements CanActivate {
         if (!decoded.sub && decoded.id) decoded.sub = decoded.id;
       }
 
-      // Token Invalidation Check via Redis and Database authoritative source
+      // Enforce presence and validity of MongoDB user identifier (sub / id)
       const userId = decoded?.sub || decoded?.id;
-      if (userId) {
-        try {
-          // 1. Check Redis cache using canonical key first (with legacy fallback)
+      if (!userId || typeof userId !== 'string' || !Types.ObjectId.isValid(userId)) {
+        throw new UnauthorizedException(
+          'Authentication token contains invalid or missing user identifier',
+        );
+      }
+
+      // Token Invalidation Check via Redis and Database authoritative source
+      try {
+          // 1. Check cache using canonical key first (with legacy fallback)
           let currentRedisVersion: number | null = null;
-          if (this.cacheManager) {
+          if (this.cacheService) {
             currentRedisVersion = await Promise.race([
-              getCachedTokenVersion(this.cacheManager, userId),
+              getCachedTokenVersion(this.cacheService, userId),
               new Promise<null>((resolve) => setTimeout(() => resolve(null), 150)),
             ]);
           }
@@ -150,9 +166,9 @@ export class AuthenticationGuard implements CanActivate {
           // MongoDB is ALWAYS the authoritative source of truth.
           const expectedVersion = dbVersion;
 
-          // Repair or populate cache if Redis was missing or desynchronized
-          if (currentRedisVersion !== dbVersion && this.cacheManager) {
-            await syncTokenVersionToCache(this.cacheManager, userId, dbVersion);
+          // Repair or populate cache if cache was missing or desynchronized
+          if (currentRedisVersion !== dbVersion && this.cacheService) {
+            await syncTokenVersionToCache(this.cacheService, userId, dbVersion);
           }
 
           // Parse and validate incoming tokenVersion from JWT claims
@@ -173,9 +189,9 @@ export class AuthenticationGuard implements CanActivate {
           }
           throw new UnauthorizedException('Authentication verification failed');
         }
-      }
 
       req.user = decoded;
+      req[AUTHENTICATED_REQUEST_SYMBOL] = true;
       return true;
     } catch (error: any) {
       if (

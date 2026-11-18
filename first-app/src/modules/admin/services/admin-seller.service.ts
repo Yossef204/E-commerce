@@ -7,11 +7,9 @@ import {
 } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { Connection, Types } from 'mongoose';
-import { CACHE_MANAGER } from '@nestjs/cache-manager';
-import type { Cache } from 'cache-manager';
 import {
   CACHE_SERVICE,
-  ICacheService,
+  ICache,
 } from '../../../shared/cache/interfaces/cache-service.interface';
 import { SellingEntityRepo } from '../../../models/selling-entity/selling-entity.repository';
 import { UserRepo } from '../../../models/user/user.repository';
@@ -31,10 +29,7 @@ export class AdminSellerService {
     @InjectConnection() private readonly connection: Connection,
     @Optional()
     @Inject(CACHE_SERVICE)
-    private readonly cacheService?: ICacheService,
-    @Optional()
-    @Inject(CACHE_MANAGER)
-    private readonly cacheManager?: Cache,
+    private readonly cacheService?: ICache,
   ) {}
 
   /**
@@ -46,9 +41,6 @@ export class AdminSellerService {
     try {
       if (this.cacheService) {
         await this.cacheService.del(key);
-      }
-      if (this.cacheManager) {
-        await this.cacheManager.del(key);
       }
     } catch {
       // non-blocking
@@ -81,9 +73,8 @@ export class AdminSellerService {
       }
 
       // 2. Synchronize single canonical version across cache layers
-      const cacheTarget = this.cacheService || this.cacheManager;
-      if (cacheTarget) {
-        await syncTokenVersionToCache(cacheTarget, userIdStr, authoritativeVersion);
+      if (this.cacheService) {
+        await syncTokenVersionToCache(this.cacheService, userIdStr, authoritativeVersion);
       }
     } catch {
       // non-blocking

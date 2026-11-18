@@ -2,6 +2,7 @@ import { ExecutionContext, ForbiddenException, UnauthorizedException } from '@ne
 import { Reflector } from '@nestjs/core';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
+import { Types } from 'mongoose';
 import { PermissionsGuard } from './permissions.guard';
 import { AuthenticationGuard } from './authentication.guard';
 import { Permission } from '../enums/permission.enum';
@@ -15,22 +16,65 @@ describe('RBAC & Security Guards Verification', () => {
   let reflector: { getAllAndOverride: jest.Mock };
   let jwtService: { verifyAsync: jest.Mock };
   let configService: { get: jest.Mock };
+  let mockConnection: any;
+
+  const mockCustomerId = new Types.ObjectId().toHexString();
+  const mockSellerId = new Types.ObjectId().toHexString();
+  const mockAdminId = new Types.ObjectId().toHexString();
 
   beforeEach(() => {
     reflector = { getAllAndOverride: jest.fn() };
     jwtService = { verifyAsync: jest.fn() };
     configService = { get: jest.fn().mockReturnValue('test_secret_key') };
 
+    const mockFindById = jest.fn((id: any) => {
+      const idStr = id?.toString();
+      let role = RolesEnum.CUSTOMER;
+      if (idStr === mockSellerId) role = RolesEnum.SELLER;
+      if (idStr === mockAdminId) role = RolesEnum.ADMIN;
+
+      const doc = {
+        _id: id,
+        tokenVersion: 0,
+        status: 'ACTIVE',
+        role,
+        permissions: role === RolesEnum.ADMIN ? [Permission.PLATFORM_SUPER_ADMIN] : [],
+      };
+      return {
+        select: jest.fn().mockReturnValue({
+          lean: jest.fn().mockResolvedValue(doc),
+        }),
+        lean: jest.fn().mockResolvedValue(doc),
+      };
+    });
+
+    mockConnection = {
+      readyState: 1,
+      models: {
+        User: {
+          findById: mockFindById,
+        },
+        Permission: {
+          findOne: jest.fn().mockReturnValue({
+            lean: jest.fn().mockResolvedValue(null),
+          }),
+        },
+      },
+    };
+
     permissionsGuard = new PermissionsGuard(
       reflector as unknown as Reflector,
       jwtService as unknown as JwtService,
       configService as unknown as ConfigService,
+      mockConnection,
     );
 
     authGuard = new AuthenticationGuard(
       jwtService as unknown as JwtService,
       reflector as unknown as Reflector,
       configService as unknown as ConfigService,
+      undefined,
+      mockConnection,
     );
   });
 
@@ -70,7 +114,7 @@ describe('RBAC & Security Guards Verification', () => {
 
     it('should inject req.user and pass when valid token is verified', async () => {
       reflector.getAllAndOverride.mockReturnValue(false);
-      const validPayload = { id: 'user_123', email: 'test@example.com', role: RolesEnum.CUSTOMER };
+      const validPayload = { id: mockCustomerId, email: 'test@example.com', role: RolesEnum.CUSTOMER, tokenVersion: 0 };
       jwtService.verifyAsync.mockResolvedValue(validPayload);
 
       const req: any = { headers: { authorization: 'Bearer valid.jwt.token' } };
@@ -104,7 +148,7 @@ describe('RBAC & Security Guards Verification', () => {
 
       const req = {
         user: {
-          id: 'seller_123',
+          id: mockSellerId,
           role: RolesEnum.SELLER,
           entityStatus: 'PENDING_APPROVAL',
           permissions: [Permission.PRODUCT_CREATE],
@@ -128,7 +172,7 @@ describe('RBAC & Security Guards Verification', () => {
 
       const req = {
         user: {
-          id: 'seller_123',
+          id: mockSellerId,
           role: RolesEnum.SELLER,
           entityStatus: 'PENDING_APPROVAL',
           permissions: [Permission.PAYOUT_REQUEST],
@@ -149,7 +193,7 @@ describe('RBAC & Security Guards Verification', () => {
 
       const req = {
         user: {
-          id: 'seller_123',
+          id: mockSellerId,
           role: RolesEnum.SELLER,
           entityStatus: 'APPROVED',
           permissions: [Permission.PRODUCT_CREATE],
@@ -171,7 +215,7 @@ describe('RBAC & Security Guards Verification', () => {
 
       const req = {
         user: {
-          id: 'customer_123',
+          id: mockCustomerId,
           role: RolesEnum.CUSTOMER,
           permissions: ['profile.read', 'order.create', 'order.read_own'],
         },
@@ -194,7 +238,7 @@ describe('RBAC & Security Guards Verification', () => {
 
       const req = {
         user: {
-          id: 'customer_123',
+          id: mockCustomerId,
           role: RolesEnum.CUSTOMER,
           permissions: ['profile.read', 'order.create', 'order.read_own'],
         },
@@ -214,8 +258,8 @@ describe('RBAC & Security Guards Verification', () => {
 
       const req = {
         user: {
-          id: 'admin_123',
-          role: RolesEnum.SUPER_ADMIN,
+          id: mockAdminId,
+          role: RolesEnum.ADMIN,
         },
       };
       const context = createMockContext(req);

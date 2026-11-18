@@ -3,6 +3,8 @@ import { ConfigService } from '@nestjs/config';
 import {
   S3Client,
   PutObjectCommand,
+  GetObjectCommand,
+  HeadObjectCommand,
   DeleteObjectCommand,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
@@ -11,6 +13,9 @@ import {
   IUploadProvider,
   PresignedUrlOptions,
   PresignedUrlResponse,
+  PresignedPutOptions,
+  PresignedGetOptions,
+  HeadObjectResult,
 } from './upload.providers.interface';
 
 @Injectable()
@@ -21,14 +26,15 @@ export class S3StorageProvider implements IUploadProvider {
   private readonly logger = new Logger(S3StorageProvider.name);
 
   constructor(private readonly configService: ConfigService) {
-    this.region = this.configService.get('s3').region as string;
-    this.bucketName = this.configService.get('s3').bucket;
+    const s3Config = this.configService.get('s3') || {};
+    this.region = (s3Config.region as string) || 'us-east-1';
+    this.bucketName = (s3Config.bucket as string) || 'test-bucket';
 
     this.s3Client = new S3Client({
       region: this.region,
       credentials: {
-        accessKeyId: this.configService.get('s3').access as string,
-        secretAccessKey: this.configService.get('s3').secret as string,
+        accessKeyId: (s3Config.access as string) || 'mock_access',
+        secretAccessKey: (s3Config.secret as string) || 'mock_secret',
       },
     });
   }
@@ -53,6 +59,59 @@ export class S3StorageProvider implements IUploadProvider {
     const publicUrl = `https://${this.bucketName}.s3.${this.region}.amazonaws.com/${fileKey}`;
 
     return { uploadUrl, fileKey, publicUrl };
+  }
+
+  async generatePresignedPutUrl(
+    options: PresignedPutOptions,
+  ): Promise<string> {
+    const command = new PutObjectCommand({
+      Bucket: this.bucketName,
+      Key: options.key,
+      ContentType: options.contentType,
+    });
+
+    return getSignedUrl(this.s3Client, command, {
+      expiresIn: options.expiresInSeconds ?? 900,
+    });
+  }
+
+  async generatePresignedGetUrl(
+    options: PresignedGetOptions,
+  ): Promise<string> {
+    const command = new GetObjectCommand({
+      Bucket: this.bucketName,
+      Key: options.key,
+    });
+
+    return getSignedUrl(this.s3Client, command, {
+      expiresIn: options.expiresInSeconds ?? 900,
+    });
+  }
+
+  async headObject(key: string): Promise<HeadObjectResult | null> {
+    try {
+      const command = new HeadObjectCommand({
+        Bucket: this.bucketName,
+        Key: key,
+      });
+
+      const response = await this.s3Client.send(command);
+      return {
+        contentLength: response.ContentLength,
+        contentType: response.ContentType,
+        eTag: response.ETag,
+      };
+    } catch (error: any) {
+      if (
+        error.name === 'NotFound' ||
+        error.$metadata?.httpStatusCode === 404 ||
+        error.name === 'NoSuchKey'
+      ) {
+        return null;
+      }
+      this.logger.error(`Error in headObject for key ${key}: ${error.message}`, error.stack);
+      throw error;
+    }
   }
 
   async deleteFile(fileKey: string): Promise<void> {

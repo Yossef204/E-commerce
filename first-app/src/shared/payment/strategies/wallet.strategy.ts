@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { PaymentMethod } from '../enums/payment-method.enum';
 import { PaymentProvider } from '../enums/payment-provider.enum';
 import {
@@ -20,11 +21,13 @@ export class WalletPaymentStrategy implements IPaymentStrategy {
     private readonly vodafoneCashProvider: VodafoneCashPaymentStrategy,
     private readonly paymobProvider: PaymobPaymentStrategy,
     private readonly mockProvider: MockPaymentStrategy,
+    private readonly configService: ConfigService,
   ) {}
 
   private getActiveProvider(): IPaymentStrategy {
     const configuredProvider = (
-      process.env.WALLET_PAYMENT_PROVIDER || PaymentProvider.PAYMOB
+      this.configService.get<string>('WALLET_PAYMENT_PROVIDER') ||
+      PaymentProvider.PAYMOB
     ).toUpperCase();
 
     switch (configuredProvider) {

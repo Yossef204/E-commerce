@@ -16,14 +16,25 @@ export interface IUser {
   emailVerificationOtpHash?: string | null;
   emailVerificationOtpExpiresAt?: Date | null;
   sellingEntityId?: Types.ObjectId | string | null;
+  sellerProfile?: {
+    isVerified?: boolean;
+    verifiedAt?: Date | null;
+  };
   tokenVersion?: number;
+  gender?: GenderEnum;
 }
 
 export interface IAdmin extends IUser {
   isActive?: boolean;
+  permissions?: string[];
 }
 
 export interface ISeller extends IUser {}
+
+export interface ICompanyAdmin extends IUser {
+  sellingEntityId?: Types.ObjectId | string | null;
+  permissions?: string[];
+}
 
 export interface ICustomer extends IUser {
   address?: string;

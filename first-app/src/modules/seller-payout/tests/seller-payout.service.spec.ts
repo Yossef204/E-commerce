@@ -41,11 +41,18 @@ describe('SellerPayoutService', () => {
     client: {
       topology: {
         description: {
-          type: 'Single',
+          type: 'ReplicaSetWithPrimary',
+          setName: 'rs0',
         },
       },
     },
-    startSession: jest.fn(),
+    startSession: jest.fn().mockResolvedValue({
+      startTransaction: jest.fn(),
+      commitTransaction: jest.fn().mockResolvedValue(undefined),
+      abortTransaction: jest.fn().mockResolvedValue(undefined),
+      endSession: jest.fn().mockResolvedValue(undefined),
+      inTransaction: jest.fn().mockReturnValue(true),
+    }),
   };
 
   const createMockQuery = (resolvedValue: any) => {
@@ -547,7 +554,7 @@ describe('SellerPayoutService', () => {
           balanceAfter: 2000,
           status: LedgerEntryStatusEnum.SETTLED,
         }),
-        undefined,
+        expect.anything(),
       );
     });
   });

@@ -1,8 +1,11 @@
-import { Injectable } from '@nestjs/common';
+
+import { BadRequestException, Injectable } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { AbstractRepo } from '../abstract.repository';
 import { Inventory, TInventory } from './inventory.schema';
+
+export type InventoryUpdateOptions = Parameters<Model<TInventory>['updateOne']>[2];
 
 @Injectable()
 export class InventoryRepo extends AbstractRepo<TInventory> {
@@ -15,43 +18,30 @@ export class InventoryRepo extends AbstractRepo<TInventory> {
   }
 
   /**
-   * Atomic restocking when an item is returned or restocked
+   * Atomically add stock.
+   * Increments the inventory version to support optimistic concurrency.
    */
-  public async restockAtomic(
-    sku: string,
+  public async addStockAtomic(
+    inventoryId: Types.ObjectId,
     quantity: number,
-    options?: any,
-  ): Promise<void> {
-    await this._model
+    options?: InventoryUpdateOptions,
+  ): Promise<boolean> {
+    if (!Number.isSafeInteger(quantity) || quantity <= 0 || quantity > Number.MAX_SAFE_INTEGER) {
+      throw new BadRequestException('Quantity must be a positive safe integer');
+    }
+    const result = await this._model
       .updateOne(
-        { sku },
+        {
+          _id: inventoryId,
+          availableStock: { $lte: Number.MAX_SAFE_INTEGER - quantity },
+        },
         {
           $inc: {
             availableStock: quantity,
+            __v: 1,
           },
         },
         options,
-      )
-      .exec();
-  }
-
-  /**
-   * Atomic stock reservation using lock-free conditional query ($gte) and $inc update.
-   * Eliminates race conditions and overselling completely.
-   */
-  public async reserveStockAtomic(
-    sku: string,
-    quantity: number,
-  ): Promise<boolean> {
-    const result = await this._model
-      .updateOne(
-        { sku, availableStock: { $gte: quantity } },
-        {
-          $inc: {
-            availableStock: -quantity,
-            reservedStock: quantity,
-          },
-        },
       )
       .exec();
 
@@ -59,43 +49,165 @@ export class InventoryRepo extends AbstractRepo<TInventory> {
   }
 
   /**
-   * Atomic stock release to return reserved stock back to available stock (e.g. order cancellation/timeout).
+   * Set available stock only if the expected version still matches.
+   * Returns modifiedCount = 0 when the record changed concurrently.
+   */
+  public async setStockAtomic(
+    inventoryId: Types.ObjectId,
+    expectedVersion: number,
+    quantity: number,
+    options?: InventoryUpdateOptions,
+  ): Promise<boolean> {
+    if (!Number.isSafeInteger(quantity) || quantity < 0 || quantity > Number.MAX_SAFE_INTEGER) {
+      throw new BadRequestException('Quantity must be a non-negative safe integer');
+    }
+    const result = await this._model
+      .updateOne(
+        {
+          _id: inventoryId,
+          __v: expectedVersion,
+        },
+        {
+          $set: {
+            availableStock: quantity,
+          },
+          $inc: {
+            __v: 1,
+          },
+        },
+        options,
+      )
+      .exec();
+
+    return result.modifiedCount > 0;
+  }
+
+  /**
+   * Atomically restock inventory.
+   */
+  public async restockAtomic(
+    sku: string,
+    quantity: number,
+    options?: InventoryUpdateOptions,
+  ): Promise<boolean> {
+    if (!Number.isSafeInteger(quantity) || quantity <= 0 || quantity > Number.MAX_SAFE_INTEGER) {
+      throw new BadRequestException('Restock quantity must be a positive safe integer');
+    }
+    const result = await this._model
+      .updateOne(
+        {
+          sku,
+          availableStock: { $lte: Number.MAX_SAFE_INTEGER - quantity },
+        },
+        {
+          $inc: {
+            availableStock: quantity,
+            __v: 1,
+          },
+        },
+        options,
+      )
+      .exec();
+
+    return result.modifiedCount > 0;
+  }
+
+  /**
+   * Atomically reserve stock if sufficient quantity is available.
+   */
+  public async reserveStockAtomic(
+    sku: string,
+    quantity: number,
+    options?: InventoryUpdateOptions,
+  ): Promise<boolean> {
+    if (!Number.isSafeInteger(quantity) || quantity <= 0 || quantity > Number.MAX_SAFE_INTEGER) {
+      throw new BadRequestException('Reservation quantity must be a positive safe integer');
+    }
+    const result = await this._model
+      .updateOne(
+        {
+          sku: sku.trim(),
+          availableStock: { $gte: quantity },
+          reservedStock: { $lte: Number.MAX_SAFE_INTEGER - quantity },
+        },
+        {
+          $inc: {
+            availableStock: -quantity,
+            reservedStock: quantity,
+            __v: 1,
+          },
+        },
+        { ...options, upsert: false },
+      )
+      .exec();
+
+    return result.modifiedCount > 0;
+  }
+
+  /**
+   * Atomically release reserved stock back to available stock.
    */
   public async releaseStockAtomic(
     sku: string,
     quantity: number,
-  ): Promise<void> {
-    await this._model
+    options?: InventoryUpdateOptions,
+  ): Promise<boolean> {
+    if (!Number.isSafeInteger(quantity) || quantity <= 0 || quantity > Number.MAX_SAFE_INTEGER) {
+      throw new BadRequestException('Release quantity must be a positive safe integer');
+    }
+    const result = await this._model
       .updateOne(
-        { sku, reservedStock: { $gte: quantity } },
+        {
+          sku: sku.trim(),
+          reservedStock: { $gte: quantity },
+          availableStock: { $lte: Number.MAX_SAFE_INTEGER - quantity },
+        },
         {
           $inc: {
             availableStock: quantity,
             reservedStock: -quantity,
+            __v: 1,
           },
         },
+        { ...options, upsert: false },
       )
       .exec();
+
+    return result.modifiedCount > 0;
   }
 
   /**
-   * Atomic stock commit after payment confirmation to finalize reservation.
+   * Atomically commit reserved stock after payment confirmation.
    */
-  public async commitStockAtomic(sku: string, quantity: number): Promise<void> {
-    await this._model
+  public async commitStockAtomic(
+    sku: string,
+    quantity: number,
+    options?: InventoryUpdateOptions,
+  ): Promise<boolean> {
+    if (!Number.isSafeInteger(quantity) || quantity <= 0 || quantity > Number.MAX_SAFE_INTEGER) {
+      throw new BadRequestException('Commit quantity must be a positive safe integer');
+    }
+    const result = await this._model
       .updateOne(
-        { sku, reservedStock: { $gte: quantity } },
+        {
+          sku: sku.trim(),
+          reservedStock: { $gte: quantity },
+        },
         {
           $inc: {
             reservedStock: -quantity,
+            __v: 1,
           },
         },
+        { ...options, upsert: false },
       )
       .exec();
+
+    return result.modifiedCount > 0;
   }
 
   /**
-   * Batch fetch inventories by product IDs for DataLoaders
+   * Batch fetch inventories by product IDs for DataLoaders.
    */
   public async findByProductIds(
     productIds: (string | Types.ObjectId)[],
@@ -103,7 +215,13 @@ export class InventoryRepo extends AbstractRepo<TInventory> {
     const validIds = productIds
       .filter((id) => Boolean(id) && Types.ObjectId.isValid(id.toString()))
       .map((id) => new Types.ObjectId(id.toString()));
-    if (validIds.length === 0) return [];
-    return this._model.find({ productId: { $in: validIds } }).exec();
+
+    if (validIds.length === 0) {
+      return [];
+    }
+
+    return this._model
+      .find({ productId: { $in: validIds } })
+      .exec();
   }
 }

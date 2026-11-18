@@ -3,6 +3,7 @@ import {
   BadRequestException,
   ConflictException,
   NotFoundException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { Types } from 'mongoose';
 import { BrandService } from './brand.service';
@@ -10,6 +11,7 @@ import { BrandRepo } from '../../models/brand/brand.repository';
 import { CategoryRepo } from '../../models/category/category.repository';
 import { ProductRepo } from '../../models/product/product.repository';
 import { Brand } from './entities/brand.entity';
+import { RolesEnum } from '../../common/enums/roles';
 
 describe('BrandService', () => {
   let service: BrandService;
@@ -28,6 +30,7 @@ describe('BrandService', () => {
     getOne: jest.Mock;
   };
   let productRepo: {
+    countDocuments: jest.Mock;
     model: {
       countDocuments: jest.Mock;
     };
@@ -67,6 +70,7 @@ describe('BrandService', () => {
     };
 
     productRepo = {
+      countDocuments: jest.fn(),
       model: {
         countDocuments: jest.fn(),
       },
@@ -250,9 +254,18 @@ describe('BrandService', () => {
   });
 
   describe('remove', () => {
-    it('should soft delete brand if no active products are associated', async () => {
+    const mockSellerEntityA = new Types.ObjectId('650000000000000000000055');
+    const mockSellerEntityB = new Types.ObjectId('650000000000000000000066');
+
+    const mockPrivateBrandA: Brand & { _id: Types.ObjectId } = {
+      ...mockBrand,
+      _id: new Types.ObjectId('650000000000000000000077'),
+      sellingEntityId: mockSellerEntityA,
+    };
+
+    it('D01 / D09: should soft delete brand when total products count is 0 (HTTP 200 OK)', async () => {
       brandRepo.getOne.mockResolvedValue(mockBrand);
-      productRepo.model.countDocuments.mockResolvedValue(0);
+      productRepo.countDocuments.mockResolvedValue(0);
       brandRepo.updateOne.mockResolvedValue({
         ...mockBrand,
         isDeleted: true,
@@ -261,6 +274,10 @@ describe('BrandService', () => {
 
       const result = await service.remove(mockBrandId.toString());
 
+      expect(productRepo.countDocuments).toHaveBeenCalledWith({
+        brandId: mockBrandId,
+        isDeleted: { $ne: true },
+      });
       expect(brandRepo.updateOne).toHaveBeenCalledWith(
         { _id: mockBrandId },
         { $set: { isDeleted: true, deletedAt: expect.any(Date) } },
@@ -269,14 +286,104 @@ describe('BrandService', () => {
       expect(result.message).toBe('Brand deleted successfully');
     });
 
-    it('should throw ConflictException if active products are associated with the brand', async () => {
+    it('D07: should strictly reject deletion with HTTP 409 Conflict if active products are associated (isActive: true / status: ACTIVE)', async () => {
       brandRepo.getOne.mockResolvedValue(mockBrand);
-      productRepo.model.countDocuments.mockResolvedValue(3);
+      productRepo.countDocuments.mockResolvedValue(3); // 3 active products
 
       await expect(service.remove(mockBrandId.toString())).rejects.toThrow(
-        ConflictException,
+        new ConflictException(
+          'Cannot delete brand because it is currently linked to existing products. Reassign or remove all products first.',
+        ),
       );
+      expect(productRepo.countDocuments).toHaveBeenCalledWith({
+        brandId: mockBrandId,
+        isDeleted: { $ne: true },
+      });
       expect(brandRepo.updateOne).not.toHaveBeenCalled();
+    });
+
+    it('D08: should strictly reject deletion with HTTP 409 Conflict if inactive products are associated (isActive: false, DRAFT, ARCHIVED)', async () => {
+      brandRepo.getOne.mockResolvedValue(mockBrand);
+      productRepo.countDocuments.mockResolvedValue(1); // 1 inactive / draft product
+
+      await expect(service.remove(mockBrandId.toString())).rejects.toThrow(
+        new ConflictException(
+          'Cannot delete brand because it is currently linked to existing products. Reassign or remove all products first.',
+        ),
+      );
+      expect(productRepo.countDocuments).toHaveBeenCalledWith({
+        brandId: mockBrandId,
+        isDeleted: { $ne: true },
+      });
+      expect(brandRepo.updateOne).not.toHaveBeenCalled();
+    });
+
+    it('D04: should reject tenant (seller / company_admin) attempting to delete a Global brand with HTTP 403 Forbidden', async () => {
+      // mockBrand has sellingEntityId: undefined / null (Global brand)
+      brandRepo.getOne.mockResolvedValue({ ...mockBrand, sellingEntityId: null });
+
+      const tenantUser = {
+        role: RolesEnum.SELLER,
+        sellingEntityId: mockSellerEntityA,
+        permissions: ['brand.delete.own'],
+      };
+
+      await expect(
+        service.remove(mockBrandId.toString(), tenantUser),
+      ).rejects.toThrow(
+        new ForbiddenException(
+          'You do not have permission to modify a global platform brand',
+        ),
+      );
+      expect(productRepo.countDocuments).not.toHaveBeenCalled();
+      expect(brandRepo.updateOne).not.toHaveBeenCalled();
+    });
+
+    it("D05: should reject tenant attempting to delete another tenant's private brand with HTTP 403 Forbidden", async () => {
+      brandRepo.getOne.mockResolvedValue(mockPrivateBrandA); // owned by Entity A
+
+      const foreignTenantUser = {
+        role: RolesEnum.SELLER,
+        sellingEntityId: mockSellerEntityB, // Entity B attempting to delete Entity A's brand
+        permissions: ['brand.delete.own'],
+      };
+
+      await expect(
+        service.remove(mockPrivateBrandA._id.toString(), foreignTenantUser),
+      ).rejects.toThrow(
+        new ForbiddenException(
+          'You do not have permission to modify another tenant brand',
+        ),
+      );
+      expect(productRepo.countDocuments).not.toHaveBeenCalled();
+      expect(brandRepo.updateOne).not.toHaveBeenCalled();
+    });
+
+    it("should allow tenant to delete their own private brand when productCount === 0", async () => {
+      brandRepo.getOne.mockResolvedValue(mockPrivateBrandA);
+      productRepo.countDocuments.mockResolvedValue(0);
+      brandRepo.updateOne.mockResolvedValue({
+        ...mockPrivateBrandA,
+        isDeleted: true,
+        deletedAt: new Date(),
+      });
+
+      const ownerUser = {
+        role: RolesEnum.SELLER,
+        sellingEntityId: mockSellerEntityA,
+        permissions: ['brand.delete.own'],
+      };
+
+      const result = await service.remove(
+        mockPrivateBrandA._id.toString(),
+        ownerUser,
+      );
+
+      expect(result.success).toBe(true);
+      expect(brandRepo.updateOne).toHaveBeenCalledWith(
+        { _id: mockPrivateBrandA._id },
+        { $set: { isDeleted: true, deletedAt: expect.any(Date) } },
+      );
     });
 
     it('should throw NotFoundException if brand does not exist', async () => {
@@ -284,6 +391,12 @@ describe('BrandService', () => {
 
       await expect(service.remove(mockBrandId.toString())).rejects.toThrow(
         NotFoundException,
+      );
+    });
+
+    it('should throw BadRequestException if id format is invalid', async () => {
+      await expect(service.remove('invalid-object-id')).rejects.toThrow(
+        BadRequestException,
       );
     });
   });

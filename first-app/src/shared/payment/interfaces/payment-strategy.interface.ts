@@ -5,6 +5,9 @@ export interface ProcessPaymentDto {
   currency: string;
   customerId: string;
   orderId: string;
+  paymentId?: string;
+  attemptId?: string;
+  merchantOrderReference?: string;
   idempotencyKey?: string;
   walletNumber?: string;
   transferReference?: string;
@@ -16,14 +19,19 @@ export interface PaymentResult {
   transactionId: string;
   method: PaymentMethod;
   status: 'CAPTURED' | 'FAILED' | 'PENDING';
+  providerOrderId?: string;
+  providerTransactionId?: string;
+  merchantOrderReference?: string;
+  attemptId?: string;
   rawResponse?: any;
   errorMessage?: string;
+  isNetworkTimeout?: boolean;
 }
 
 export interface RefundResult {
   success: boolean;
   refundId: string;
-  status: 'REFUNDED' | 'FAILED';
+  status: 'REFUNDED' | 'FAILED' | 'UNKNOWN' | 'RECONCILIATION_REQUIRED';
   rawResponse?: any;
   errorMessage?: string;
 }

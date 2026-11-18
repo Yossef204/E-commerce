@@ -1,9 +1,12 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { NotFoundException } from '@nestjs/common';
-import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { Types } from 'mongoose';
 import { PermissionsService } from './permissions.service';
 import { PermissionRepo } from '../../models/permission/permission.repository';
+import {
+  CACHE_SERVICE,
+  ICache,
+} from '../../shared/cache/interfaces/cache-service.interface';
 
 describe('PermissionsService', () => {
   let service: PermissionsService;
@@ -14,11 +17,7 @@ describe('PermissionsService', () => {
     updateOne: jest.Mock;
     deleteOne: jest.Mock;
   };
-  let cacheManager: {
-    get: jest.Mock;
-    set: jest.Mock;
-    store?: any;
-  };
+  let mockCacheService: ICache;
 
   const mockPermissionId = new Types.ObjectId('650000000000000000000077');
   const mockUserId = new Types.ObjectId('650000000000000000000088');
@@ -38,14 +37,10 @@ describe('PermissionsService', () => {
       deleteOne: jest.fn(),
     };
 
-    cacheManager = {
+    mockCacheService = {
       get: jest.fn().mockResolvedValue('1'),
       set: jest.fn().mockResolvedValue(undefined),
-      store: {
-        client: {
-          incr: jest.fn().mockResolvedValue(2),
-        },
-      },
+      del: jest.fn().mockResolvedValue(undefined),
     };
 
     const module: TestingModule = await Test.createTestingModule({
@@ -56,8 +51,8 @@ describe('PermissionsService', () => {
           useValue: permissionRepo,
         },
         {
-          provide: CACHE_MANAGER,
-          useValue: cacheManager,
+          provide: CACHE_SERVICE,
+          useValue: mockCacheService,
         },
       ],
     }).compile();
@@ -88,8 +83,10 @@ describe('PermissionsService', () => {
         dto.userId,
         dto.permissions,
       );
-      expect(cacheManager.store.client.incr).toHaveBeenCalledWith(
+      expect(mockCacheService.set).toHaveBeenCalledWith(
         `auth:token_version:${mockUserId.toString()}`,
+        expect.any(Number),
+        expect.any(Number),
       );
       expect(result).toEqual(mockPermissionDoc);
     });
@@ -139,7 +136,7 @@ describe('PermissionsService', () => {
       expect(result).toEqual(mockPermissionDoc);
     });
 
-    it('should throw NotFoundException if record not found by id', async () => {
+    it('should throw NotFoundException if permission record not found', async () => {
       permissionRepo.getOne.mockResolvedValue(null);
 
       await expect(
@@ -164,8 +161,10 @@ describe('PermissionsService', () => {
         { _id: mockPermissionId },
         { $set: { permissions: ['products.create', 'products.delete'] } },
       );
-      expect(cacheManager.store.client.incr).toHaveBeenCalledWith(
+      expect(mockCacheService.set).toHaveBeenCalledWith(
         `auth:token_version:${mockUserId.toString()}`,
+        expect.any(Number),
+        expect.any(Number),
       );
       expect(result).toEqual(updatedDoc);
     });
@@ -192,8 +191,10 @@ describe('PermissionsService', () => {
       expect(permissionRepo.deleteOne).toHaveBeenCalledWith({
         _id: mockPermissionId,
       });
-      expect(cacheManager.store.client.incr).toHaveBeenCalledWith(
+      expect(mockCacheService.set).toHaveBeenCalledWith(
         `auth:token_version:${mockUserId.toString()}`,
+        expect.any(Number),
+        expect.any(Number),
       );
       expect(result).toEqual({
         success: true,

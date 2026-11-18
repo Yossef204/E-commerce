@@ -34,6 +34,7 @@ import { RolesEnum } from '../../common/enums/roles';
 import { Public } from '../../common/decorators/public.decorator';
 import { Auditable } from '../../common/decorators/auditable.decorator';
 import { AuditActionEnum } from '../../common/enums/audit-action.enum';
+import { ParseObjectIdPipe } from '../../common/pipes/parse-object-id.pipe';
 
 @ApiTags('Brands')
 @ApiBearerAuth('JWT-auth')
@@ -140,7 +141,7 @@ export class BrandController {
     description: 'Invalid brand ID format',
   })
   @ApiResponse({ status: HttpStatus.NOT_FOUND, description: 'Brand not found' })
-  async findOne(@Param('id') id: string, @Req() req?: any) {
+  async findOne(@Param('id', ParseObjectIdPipe) id: string, @Req() req?: any) {
     if (!id || !Types.ObjectId.isValid(id)) {
       throw new BadRequestException('Invalid brand ID format');
     }
@@ -174,7 +175,7 @@ export class BrandController {
     description: 'Brand name already exists',
   })
   async update(
-    @Param('id') id: string,
+    @Param('id', ParseObjectIdPipe) id: string,
     @Body() updateBrandDto: UpdateBrandDto,
     @Req() req?: any,
   ) {
@@ -208,9 +209,9 @@ export class BrandController {
   })
   @ApiResponse({
     status: HttpStatus.CONFLICT,
-    description: 'Brand is linked to active products',
+    description: 'Brand is linked to existing products',
   })
-  async remove(@Param('id') id: string, @Req() req?: any) {
+  async remove(@Param('id', ParseObjectIdPipe) id: string, @Req() req?: any) {
     if (!id || !Types.ObjectId.isValid(id)) {
       throw new BadRequestException('Invalid brand ID format');
     }

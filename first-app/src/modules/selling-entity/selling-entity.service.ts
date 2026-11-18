@@ -6,8 +6,6 @@ import {
   Inject,
   Optional,
 } from '@nestjs/common';
-import { CACHE_MANAGER } from '@nestjs/cache-manager';
-import type { Cache } from 'cache-manager';
 import { InjectConnection } from '@nestjs/mongoose';
 import { Connection, Types } from 'mongoose';
 import { SellingEntityRepo } from '../../models/selling-entity/selling-entity.repository';
@@ -39,7 +37,7 @@ import {
 import { runSafeTransaction } from '../../common/utils/transaction.util';
 import {
   CACHE_SERVICE,
-  ICacheService,
+  ICache,
 } from '../../shared/cache/interfaces/cache-service.interface';
 
 @Injectable()
@@ -55,8 +53,7 @@ export class SellingEntityService {
     private readonly permissionRepo: PermissionRepo,
     private readonly brandRepo: BrandRepo,
     @InjectConnection() private readonly connection: Connection,
-    @Optional() @Inject(CACHE_SERVICE) private readonly cacheService?: ICacheService,
-    @Optional() @Inject(CACHE_MANAGER) private readonly cacheManager?: Cache,
+    @Optional() @Inject(CACHE_SERVICE) private readonly cacheService?: ICache,
   ) {}
 
   async invalidateEntityCache(entityId: string | Types.ObjectId): Promise<void> {
@@ -65,9 +62,6 @@ export class SellingEntityService {
     try {
       if (this.cacheService) {
         await this.cacheService.del(key);
-      }
-      if (this.cacheManager) {
-        await this.cacheManager.del(key);
       }
     } catch {
       // non-blocking
@@ -99,9 +93,8 @@ export class SellingEntityService {
       }
 
       // 2. Synchronize single canonical version across cache layers
-      const cacheTarget = this.cacheService || this.cacheManager;
-      if (cacheTarget) {
-        await syncTokenVersionToCache(cacheTarget, userIdStr, authoritativeVersion);
+      if (this.cacheService) {
+        await syncTokenVersionToCache(this.cacheService, userIdStr, authoritativeVersion);
       }
     } catch {
       // non-blocking

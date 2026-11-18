@@ -7,6 +7,11 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as crypto from 'crypto';
+import {
+  verifyPaymobPostWebhook,
+  verifyPaymobGetRedirect,
+  validateHmacFormat,
+} from '../../shared/payment/crypto/paymob-crypto.util';
 
 export interface PaymobBillingData {
   firstName?: string;
@@ -27,6 +32,7 @@ export interface PaymobBillingData {
 export interface InitiatePaymentParams {
   amount: number;
   orderId?: string;
+  attemptId?: string;
   billingData?: PaymobBillingData;
   items?: any[];
 }
@@ -36,6 +42,8 @@ export interface InitiatePaymentResult {
   iframeUrl: string;
   paymentKey: string;
   paymobOrderId: number;
+  attemptId: string;
+  merchantOrderId: string;
   amount: number;
   currency: string;
 }
@@ -272,11 +280,19 @@ export class PaymobService {
     // Step 1: Authentication Token
     const authToken = await this.authenticate();
 
-    // Step 2: Register Order
+    // Step 2: Register Order with structured unique attempt reference (SEC-07 & SEC-06)
+    const attemptId =
+      params.attemptId ||
+      `att_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+
+    const merchantOrderId = params.orderId
+      ? `MO-${params.orderId}-${attemptId}`
+      : `MO-ORD_${Date.now()}-${attemptId}`;
+
     const paymobOrder = await this.registerOrder(
       authToken,
       params.amount,
-      params.orderId,
+      merchantOrderId,
       params.items,
     );
 
@@ -294,7 +310,7 @@ export class PaymobService {
     const iframeUrl = `${cleanBase}/api/acceptance/iframes/${iframe}?payment_token=${paymentKey}`;
 
     this.logger.log(
-      `Paymob card session successfully created for Order ${params.orderId || paymobOrder.id}`,
+      `Paymob card session successfully created for Order ${params.orderId || paymobOrder.id} (Attempt: ${attemptId})`,
     );
 
     return {
@@ -302,14 +318,64 @@ export class PaymobService {
       iframeUrl,
       paymentKey,
       paymobOrderId: paymobOrder.id,
+      attemptId,
+      merchantOrderId,
       amount: params.amount,
       currency: 'EGP',
     };
   }
 
   /**
-   * HMAC-SHA512 Cryptographic Signature Verification
-   * Formats the required Paymob fields and verifies against incoming query.hmac
+   * Cryptographic Signature Verification for Server-to-Server POST Webhooks (HMAC-SHA512)
+   * Follows the official 20-field standard specification with constant-time comparison.
+   * Alphabetical query fallback is strictly disallowed for server-to-server POST webhooks.
+   */
+  verifyWebhookHmac(body: any, signature: string): boolean {
+    const secret = this.hmacSecret;
+    if (!secret) {
+      this.logger.warn('Paymob HMAC secret is not configured; verification skipped');
+      return false;
+    }
+
+    if (!signature) {
+      return false;
+    }
+
+    const result = verifyPaymobPostWebhook(body, signature, secret);
+    if (!result.isValid) {
+      this.logger.warn(
+        `Paymob POST webhook HMAC verification failed: ${result.reason || 'signature mismatch'}`,
+      );
+      return false;
+    }
+
+    return true;
+  }
+
+  /**
+   * Cryptographic Signature Verification for Client GET Redirect Callbacks
+   * Uses sorted query parameter concatenation.
+   */
+  verifyRedirectHmac(query: Record<string, any>, signature: string): boolean {
+    const secret = this.hmacSecret;
+    if (!secret || !signature) {
+      return false;
+    }
+
+    const result = verifyPaymobGetRedirect(query, signature, secret);
+    if (!result.isValid) {
+      this.logger.warn(
+        `Paymob GET redirect HMAC verification failed: ${result.reason || 'signature mismatch'}`,
+      );
+      return false;
+    }
+
+    return true;
+  }
+
+  /**
+   * HMAC-SHA512 Cryptographic Signature Verification (Backward Compatibility Wrapper)
+   * Dispatches to either POST webhook or GET redirect verifier based on payload structure.
    */
   verifyHmac(query: any = {}, body: any = {}, headers: any = {}): boolean {
     const secret = this.hmacSecret;
@@ -328,90 +394,19 @@ export class PaymobService {
       return false;
     }
 
-    const obj = body?.obj || body || query;
+    // If body contains transaction data, verify as POST webhook (no alphabetical fallback)
+    const hasBodyData =
+      body &&
+      typeof body === 'object' &&
+      (body.obj !== undefined || body.id !== undefined || body.amount_cents !== undefined);
 
-    // 1. Standard 20-field Paymob Transaction Processed concatenation
-    const standardFields = [
-      obj.amount_cents,
-      obj.created_at,
-      obj.currency,
-      obj.error_occured,
-      obj.has_parent_transaction,
-      obj.id,
-      obj.integration_id,
-      obj.is_3d_secure,
-      obj.is_auth,
-      obj.is_capture,
-      obj.is_refunded,
-      obj.is_standalone_payment,
-      obj.is_voided,
-      obj.order?.id ?? obj['order.id'] ?? obj.order,
-      obj.owner,
-      obj.pending,
-      obj.source_data?.pan ?? obj['source_data.pan'],
-      obj.source_data?.sub_type ?? obj['source_data.sub_type'],
-      obj.source_data?.type ?? obj['source_data.type'],
-      obj.success,
-    ]
-      .map((val) => (val === undefined || val === null ? '' : String(val)))
-      .join('');
-
-    const standardHmac = crypto
-      .createHmac('sha512', secret)
-      .update(standardFields)
-      .digest('hex');
-
-    if (standardHmac.toLowerCase() === receivedHmac.toLowerCase()) {
-      return true;
+    if (hasBodyData) {
+      return this.verifyWebhookHmac(body, receivedHmac);
     }
 
-    // 2. Classic 14-field concatenation
-    const classicFields = [
-      obj.amount_cents,
-      obj.created_at,
-      obj.currency,
-      obj.error_occured,
-      obj.has_parent_transaction,
-      obj.id,
-      obj.integration_id,
-      obj.is_3d_secure,
-      obj.is_auth,
-      obj.is_capture,
-      obj.is_refunded,
-      obj.is_standalone_payment,
-      obj.is_voided,
-      obj.order?.id ?? obj['order.id'] ?? obj.order ?? obj.order_id,
-    ]
-      .map((val) => (val === undefined || val === null ? '' : String(val)))
-      .join('');
-
-    const classicHmac = crypto
-      .createHmac('sha512', secret)
-      .update(classicFields)
-      .digest('hex');
-
-    if (classicHmac.toLowerCase() === receivedHmac.toLowerCase()) {
-      return true;
-    }
-
-    // 3. Alphabetical query parameter concatenation fallback (for redirect callbacks)
-    if (query && typeof query === 'object') {
-      const sortedKeys = Object.keys(query)
-        .filter((k) => k.toLowerCase() !== 'hmac')
-        .sort();
-
-      const alphaConcat = sortedKeys
-        .map((k) => (query[k] === undefined || query[k] === null ? '' : String(query[k])))
-        .join('');
-
-      const alphaHmac = crypto
-        .createHmac('sha512', secret)
-        .update(alphaConcat)
-        .digest('hex');
-
-      if (alphaHmac.toLowerCase() === receivedHmac.toLowerCase()) {
-        return true;
-      }
+    // Otherwise if query parameters are present, verify as GET redirect
+    if (query && typeof query === 'object' && Object.keys(query).length > 0) {
+      return this.verifyRedirectHmac(query, receivedHmac);
     }
 
     return false;

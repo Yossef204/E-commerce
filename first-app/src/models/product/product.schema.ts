@@ -101,6 +101,23 @@ export class Product {
 
 export const ProductSchema = SchemaFactory.createForClass(Product);
 
+// Virtual for backward compatibility with 'description'
+ProductSchema.virtual('description').get(function (this: any) {
+  return this.desc;
+});
+ProductSchema.virtual('isActive').get(function (this: any) {
+  return this.approvalStatus === ProductApprovalStatusEnum.APPROVED;
+});
+ProductSchema.virtual('status').get(function (this: any) {
+  return this.approvalStatus === ProductApprovalStatusEnum.APPROVED
+    ? 'ACTIVE'
+    : this.approvalStatus === ProductApprovalStatusEnum.REJECTED
+    ? 'INACTIVE'
+    : this.approvalStatus;
+});
+ProductSchema.set('toJSON', { virtuals: true });
+ProductSchema.set('toObject', { virtuals: true });
+
 // Compound indexes
 ProductSchema.index({ sellingEntityId: 1, approvalStatus: 1 });
 ProductSchema.index({ categoryId: 1, approvalStatus: 1 });

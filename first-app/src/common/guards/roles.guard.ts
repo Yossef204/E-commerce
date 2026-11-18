@@ -36,14 +36,12 @@ export class RolesGuard implements CanActivate {
       return true;
     }
 
-    let req = context.switchToHttp().getRequest();
-    if (!req) {
-      try {
-        const gqlContext = GqlExecutionContext.create(context);
-        req = gqlContext.getContext()?.req;
-      } catch {
-        // Not a GraphQL context
-      }
+    let req: any;
+    if (typeof context.getType === 'function' && context.getType<string>() === 'graphql') {
+      const gqlContext = GqlExecutionContext.create(context);
+      req = gqlContext.getContext()?.req;
+    } else {
+      req = context.switchToHttp().getRequest();
     }
 
     const user = req?.user;

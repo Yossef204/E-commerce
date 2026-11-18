@@ -7,8 +7,6 @@ import {
   Inject,
   Optional,
 } from '@nestjs/common';
-import { CACHE_MANAGER } from '@nestjs/cache-manager';
-import type { Cache } from 'cache-manager';
 import { Types } from 'mongoose';
 import { CreatePermissionDto } from './dto/create-permission.dto';
 import { UpdatePermissionDto } from './dto/update-permission.dto';
@@ -16,7 +14,7 @@ import { PermissionRepo } from '../../models/permission/permission.repository';
 import { UserRepo } from '../../models/user/user.repository';
 import {
   CACHE_SERVICE,
-  ICacheService,
+  ICache,
 } from '../../shared/cache/interfaces/cache-service.interface';
 import {
   Permission,
@@ -55,10 +53,7 @@ export class PermissionsService {
     private readonly auditService?: IPermissionAuditService,
     @Optional()
     @Inject(CACHE_SERVICE)
-    private readonly cacheService?: ICacheService,
-    @Optional()
-    @Inject(CACHE_MANAGER)
-    private readonly cacheManager?: Cache,
+    private readonly cacheService?: ICache,
   ) {}
 
   /**
@@ -90,9 +85,8 @@ export class PermissionsService {
       }
 
       // 2. Synchronize single canonical version across cache layers (no double increment!)
-      const cacheTarget = this.cacheService || this.cacheManager;
-      if (cacheTarget) {
-        await syncTokenVersionToCache(cacheTarget, idStr, authoritativeVersion);
+      if (this.cacheService) {
+        await syncTokenVersionToCache(this.cacheService, idStr, authoritativeVersion);
       }
     } catch (err: any) {
       this.logger.warn(`Failed to invalidate tokenVersion for user ${idStr}: ${err?.message}`);
@@ -177,7 +171,10 @@ export class PermissionsService {
         const actorPermDoc = await this.permissionRepo.getOne({ userId: new Types.ObjectId(actorId) });
         const actorUser = await this.userRepo.getOne({ _id: new Types.ObjectId(actorId) });
         const actorRole = actorUser?.role || RolesEnum.CUSTOMER;
-        const defaultRolePerms = (getDefaultPermissionsForRole(actorRole) as string[]) || [];
+        const isPlatformAdmin = (actorRole as string).toLowerCase() === 'admin';
+        const defaultRolePerms = isPlatformAdmin
+          ? []
+          : (getDefaultPermissionsForRole(actorRole) as string[]) || [];
 
         const actorEffectivePermissions = new Set<string>([
           ...(actorPermDoc?.permissions || []),

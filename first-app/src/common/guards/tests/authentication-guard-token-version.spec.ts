@@ -1,5 +1,5 @@
 import { Reflector } from '@nestjs/core';
-import { ExecutionContext, UnauthorizedException } from '@nestjs/common';
+import { ExecutionContext, UnauthorizedException, ForbiddenException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { Types } from 'mongoose';
@@ -13,7 +13,7 @@ describe('AuthenticationGuard — Token Version & Cache Consistency Regression S
   let configService: ConfigService;
   let mockConnection: any;
   let mockUserModel: any;
-  let mockCacheManager: any;
+  let mockCacheService: any;
   const inMemoryCache = new Map<string, any>();
 
   const userId = new Types.ObjectId().toString();
@@ -36,7 +36,7 @@ describe('AuthenticationGuard — Token Version & Cache Consistency Regression S
       },
     };
 
-    mockCacheManager = {
+    mockCacheService = {
       get: jest.fn().mockImplementation((k: string) => inMemoryCache.get(k) ?? null),
       set: jest.fn().mockImplementation((k: string, v: any) => {
         inMemoryCache.set(k, v);
@@ -48,7 +48,7 @@ describe('AuthenticationGuard — Token Version & Cache Consistency Regression S
       jwtService,
       reflector,
       configService,
-      mockCacheManager,
+      mockCacheService,
       mockConnection,
     );
 
@@ -185,8 +185,8 @@ describe('AuthenticationGuard — Token Version & Cache Consistency Regression S
     });
 
     it('MongoDB: 3, Redis: Unavailable -> Safe fallback accepts version 3', async () => {
-      // Simulate Redis cache manager throwing or timing out
-      mockCacheManager.get.mockRejectedValue(new Error('Redis connection refused'));
+      // Simulate cache service throwing or timing out
+      mockCacheService.get.mockRejectedValue(new Error('Redis connection refused'));
 
       mockUserModel.findById.mockReturnValue({
         select: jest.fn().mockReturnValue({
@@ -265,6 +265,128 @@ describe('AuthenticationGuard — Token Version & Cache Consistency Regression S
 
       const context = createMockContext('malformed_version');
       await expect(guard.canActivate(context)).rejects.toThrow(UnauthorizedException);
+    });
+  });
+
+  describe('AuthenticationGuard Security Invariant Verification', () => {
+    it('1. JWT without sub and id is rejected with UnauthorizedException', async () => {
+      const token = jwtService.sign(
+        { email: 'no_id@example.com', role: 'customer', tokenVersion: 1 },
+        { secret: 'test_jwt_secret' },
+      );
+      const context: any = {
+        switchToHttp: () => ({
+          getRequest: () => ({ headers: { authorization: `Bearer ${token}` } }),
+        }),
+        getHandler: () => ({}),
+        getClass: () => ({}),
+      };
+      await expect(guard.canActivate(context)).rejects.toThrow(UnauthorizedException);
+    });
+
+    it('2. Invalid MongoDB user identifiers are rejected with UnauthorizedException', async () => {
+      const token = jwtService.sign(
+        { sub: 'not_a_valid_mongo_id', email: 'test@example.com', role: 'customer', tokenVersion: 1 },
+        { secret: 'test_jwt_secret' },
+      );
+      const context: any = {
+        switchToHttp: () => ({
+          getRequest: () => ({ headers: { authorization: `Bearer ${token}` } }),
+        }),
+        getHandler: () => ({}),
+        getClass: () => ({}),
+      };
+      await expect(guard.canActivate(context)).rejects.toThrow(UnauthorizedException);
+    });
+
+    it('3. Missing JWT secret does not activate a fallback secret and fails securely', async () => {
+      const emptyConfigService = new ConfigService({});
+      const unconfiguredGuard = new AuthenticationGuard(
+        jwtService,
+        reflector,
+        emptyConfigService,
+        mockCacheService,
+        mockConnection,
+      );
+      const context = createMockContext(1);
+      await expect(unconfiguredGuard.canActivate(context)).rejects.toThrow(UnauthorizedException);
+    });
+
+    it('4. An untrusted pre-populated req.user cannot bypass verification when token is missing', async () => {
+      const context: any = {
+        switchToHttp: () => ({
+          getRequest: () => ({
+            headers: {},
+            user: { id: userId, sub: userId, role: 'super_admin' },
+          }),
+        }),
+        getHandler: () => ({}),
+        getClass: () => ({}),
+      };
+      await expect(guard.canActivate(context)).rejects.toThrow(UnauthorizedException);
+    });
+
+    it('4b. An untrusted pre-populated req.user cannot bypass verification when token is invalid', async () => {
+      const context: any = {
+        switchToHttp: () => ({
+          getRequest: () => ({
+            headers: { authorization: 'Bearer invalid_tampered_token' },
+            user: { id: userId, sub: userId, role: 'super_admin' },
+          }),
+        }),
+        getHandler: () => ({}),
+        getClass: () => ({}),
+      };
+      await expect(guard.canActivate(context)).rejects.toThrow(UnauthorizedException);
+    });
+
+    it('5. Valid sessions still work seamlessly and populate verified user identity', async () => {
+      mockUserModel.findById.mockReturnValue({
+        select: jest.fn().mockReturnValue({
+          lean: jest.fn().mockResolvedValue({
+            _id: new Types.ObjectId(userId),
+            status: 'ACTIVE',
+            tokenVersion: 1,
+          }),
+        }),
+      });
+
+      const context = createMockContext(1);
+      const result = await guard.canActivate(context);
+      expect(result).toBe(true);
+      const req = context.switchToHttp().getRequest();
+      expect(req.user).toBeDefined();
+      expect(req.user.sub).toBe(userId);
+    });
+
+    it('8a. Blocked accounts are rejected with ForbiddenException', async () => {
+      mockUserModel.findById.mockReturnValue({
+        select: jest.fn().mockReturnValue({
+          lean: jest.fn().mockResolvedValue({
+            _id: new Types.ObjectId(userId),
+            status: 'BLOCKED',
+            tokenVersion: 1,
+          }),
+        }),
+      });
+
+      const context = createMockContext(1);
+      await expect(guard.canActivate(context)).rejects.toThrow(ForbiddenException);
+    });
+
+    it('8b. Suspended accounts are rejected with ForbiddenException', async () => {
+      mockUserModel.findById.mockReturnValue({
+        select: jest.fn().mockReturnValue({
+          lean: jest.fn().mockResolvedValue({
+            _id: new Types.ObjectId(userId),
+            status: 'SUSPENDED',
+            tokenVersion: 1,
+          }),
+        }),
+      });
+
+      const context = createMockContext(1);
+      await expect(guard.canActivate(context)).rejects.toThrow(ForbiddenException);
     });
   });
 });

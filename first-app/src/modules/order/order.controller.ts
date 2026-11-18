@@ -13,6 +13,7 @@ import {
   HttpCode,
   HttpStatus,
   Headers,
+  UnauthorizedException,
 } from '@nestjs/common';
 import {
   ApiBearerAuth,
@@ -32,7 +33,7 @@ import { permissions } from '../../common/decorators/permissions.decorator';
 import { Permission } from '../../common/enums/permission.enum';
 import { Public } from '../../common/decorators/public.decorator';
 import { PaymentContext } from '../../shared/payment/context/payment.context';
-import { CheckoutSagaService } from '../../shared/payment/saga/checkout.saga';
+import { ParseObjectIdPipe } from '../../common/pipes/parse-object-id.pipe';
 import { RateLimit } from '../../common/decorators/rate-limit.decorator';
 import { RateLimiterGuard } from '../../common/guards/rate-limiter.guard';
 import { Auditable } from '../../common/decorators/auditable.decorator';
@@ -45,7 +46,6 @@ export class OrderController {
   constructor(
     private readonly orderService: OrderService,
     private readonly paymentContext: PaymentContext,
-    private readonly checkoutSagaService: CheckoutSagaService,
   ) {}
 
   @Public()
@@ -95,9 +95,12 @@ export class OrderController {
     if (!checkoutDto.idempotencyKey && idempotencyKeyHeader) {
       checkoutDto.idempotencyKey = idempotencyKeyHeader;
     }
-    const customerId = req.user?.id || req.user?.sub || checkoutDto.customerId;
+    const customerId = req.user?.id || req.user?.sub;
+    if (!customerId) {
+      throw new UnauthorizedException('User not authenticated');
+    }
 
-    return this.orderService.checkout(customerId, checkoutDto);
+    return this.orderService.checkout(customerId.toString(), checkoutDto);
   }
 
   @Auditable({ targetEntity: 'Order', action: AuditActionEnum.STATUS_CHANGE })
@@ -115,7 +118,7 @@ export class OrderController {
   @ApiResponse({ status: HttpStatus.OK, description: 'Order status updated successfully' })
   @ApiResponse({ status: HttpStatus.FORBIDDEN, description: 'Vendor not permitted to update another vendor order' })
   async updateEntityOrderStatus(
-    @Param('id') id: string,
+    @Param('id', ParseObjectIdPipe) id: string,
     @Body() updateDto: UpdateEntityOrderStatusDto,
     @Req() req: any,
     @Body('ownerId') ownerId?: string,
@@ -152,7 +155,7 @@ export class OrderController {
   @ApiParam({ name: 'customerId', description: 'MongoDB ObjectId of customer' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Orders retrieved' })
   async getCustomerOrders(
-    @Param('customerId') customerId: string,
+    @Param('customerId', ParseObjectIdPipe) customerId: string,
     @Req() req: any,
   ) {
     return this.orderService.getCustomerOrders(customerId, req?.user);
@@ -201,7 +204,7 @@ export class OrderController {
   @ApiParam({ name: 'sellingEntityId', description: 'MongoDB ObjectId of selling entity' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Vendor orders list' })
   async getEntityOrders(
-    @Param('sellingEntityId') sellingEntityId: string,
+    @Param('sellingEntityId', ParseObjectIdPipe) sellingEntityId: string,
     @Query('ownerId') ownerId: string,
     @Req() req: any,
   ) {
@@ -226,7 +229,7 @@ export class OrderController {
   @ApiResponse({ status: HttpStatus.BAD_REQUEST, description: 'Invalid or expired OTP' })
   @ApiResponse({ status: HttpStatus.TOO_MANY_REQUESTS, description: 'Too many failed verification attempts (max 5)' })
   async verifyCodOtp(
-    @Param('id') id: string,
+    @Param('id', ParseObjectIdPipe) id: string,
     @Body() dto: VerifyCodOtpDto,
     @Req() req: any,
   ) {
@@ -246,7 +249,7 @@ export class OrderController {
   @ApiParam({ name: 'id', description: 'MainOrder ID' })
   @ApiResponse({ status: HttpStatus.OK, description: 'New OTP dispatched' })
   async resendCodOtp(
-    @Param('id') id: string,
+    @Param('id', ParseObjectIdPipe) id: string,
     @Req() req: any,
   ) {
     const customerId = req.user?.id || req.user?.sub || req.user?._id;
@@ -265,7 +268,7 @@ export class OrderController {
   @ApiResponse({ status: HttpStatus.OK, description: 'Order details retrieved' })
   @ApiResponse({ status: HttpStatus.NOT_FOUND, description: 'Order not found' })
   async getOrderById(
-    @Param('id') id: string,
+    @Param('id', ParseObjectIdPipe) id: string,
     @Req() req: any,
   ) {
     const authenticatedUserId = req.user?.id || req.user?.sub || req.user?._id;
@@ -286,7 +289,7 @@ export class OrderController {
   @ApiResponse({ status: HttpStatus.OK, description: 'Order cancelled successfully' })
   @ApiResponse({ status: HttpStatus.NOT_FOUND, description: 'Order not found or access denied' })
   async cancelOrder(
-    @Param('id') id: string,
+    @Param('id', ParseObjectIdPipe) id: string,
     @Req() req: any,
   ) {
     const customerId = req.user?.id || req.user?.sub || req.user?._id;

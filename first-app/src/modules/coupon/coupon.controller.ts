@@ -23,6 +23,7 @@ import { permissions } from '../../common/decorators/permissions.decorator';
 import { PermissionEnum } from '../../common/enums/permissions.enum';
 import { Auditable } from '../../common/decorators/auditable.decorator';
 import { AuditActionEnum } from '../../common/enums/audit-action.enum';
+import { ParseObjectIdPipe } from '../../common/pipes/parse-object-id.pipe';
 
 @UsePipes(new ValidationPipe({ whitelist: true, transform: true }))
 @Controller('coupons')
@@ -83,7 +84,7 @@ export class CouponController {
   @permissions(PermissionEnum.COUPONS_MANAGE_GLOBAL)
   @Patch('admin/:id/status')
   async updateCouponStatus(
-    @Param('id') id: string,
+    @Param('id', ParseObjectIdPipe) id: string,
     @Body() dto: UpdateCouponStatusDto,
   ) {
     return this.couponService.updateCouponStatus(id, dto.isActive);

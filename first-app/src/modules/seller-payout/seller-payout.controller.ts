@@ -29,6 +29,7 @@ import { permissions } from '../../common/decorators/permissions.decorator';
 import { Permission } from '../../common/enums/permission.enum';
 import { Auditable } from '../../common/decorators/auditable.decorator';
 import { AuditActionEnum } from '../../common/enums/audit-action.enum';
+import { ParseObjectIdPipe } from '../../common/pipes/parse-object-id.pipe';
 
 @ApiTags('Seller Payout & Ledger')
 @ApiBearerAuth('JWT-auth')
@@ -112,7 +113,7 @@ export class SellerPayoutController {
   @ApiResponse({ status: HttpStatus.OK, description: 'Default method updated' })
   async setDefaultPayoutMethod(
     @Req() req: any,
-    @Param('id') methodId: string,
+    @Param('id', ParseObjectIdPipe) methodId: string,
     @Query('sellingEntityId') queryEntityId?: string,
   ) {
     const entityId = await this.getEntityId(req, queryEntityId);

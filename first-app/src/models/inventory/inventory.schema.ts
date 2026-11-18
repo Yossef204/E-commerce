@@ -21,10 +21,30 @@ export class Inventory {
   })
   productId: Types.ObjectId;
 
-  @Prop({ type: Number, required: true, min: 0, default: 0 })
+  @Prop({
+    type: Number,
+    required: true,
+    min: 0,
+    max: Number.MAX_SAFE_INTEGER,
+    default: 0,
+    validate: {
+      validator: (v: number) => Number.isSafeInteger(v) && v >= 0 && v <= Number.MAX_SAFE_INTEGER,
+      message: 'availableStock must be a non-negative safe integer <= MAX_SAFE_INTEGER',
+    },
+  })
   availableStock: number;
 
-  @Prop({ type: Number, required: true, min: 0, default: 0 })
+  @Prop({
+    type: Number,
+    required: true,
+    min: 0,
+    max: Number.MAX_SAFE_INTEGER,
+    default: 0,
+    validate: {
+      validator: (v: number) => Number.isSafeInteger(v) && v >= 0 && v <= Number.MAX_SAFE_INTEGER,
+      message: 'reservedStock must be a non-negative safe integer <= MAX_SAFE_INTEGER',
+    },
+  })
   reservedStock: number;
 }
 
