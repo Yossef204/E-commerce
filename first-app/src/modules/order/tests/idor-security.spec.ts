@@ -26,15 +26,16 @@ import { PERMISSIONS_KEY } from '../../../common/decorators/permissions.decorato
 import { MainOrderRepo } from '../../../models/order/main-order.repository';
 import { EntityOrderRepo } from '../../../models/order/entity-order.repository';
 import { InventoryRepo } from '../../../models/inventory/inventory.repository';
+import { StockReservationRepo } from '../../../models/inventory/stock-reservation.repository';
 import { ProductRepo } from '../../../models/product/product.repository';
 import { SellingEntityRepo } from '../../../models/selling-entity/selling-entity.repository';
 import { UserRepo } from '../../../models/user/user.repository';
 import { EscrowRepo } from '../../../models/escrow/escrow.repository';
 import { LedgerRepo } from '../../../models/ledger/ledger.repository';
 import { PaymentRepo } from '../../../models/payment/payment.repository';
+import { PaymentAttemptRepo } from '../../../models/payment/payment-attempt.repository';
 import { ReturnRequestRepo } from '../../../models/return/return-request.repository';
 import { PaymentContext } from '../../../shared/payment/context/payment.context';
-import { CheckoutSagaService } from '../../../shared/payment/saga/checkout.saga';
 import { CouponService } from '../../coupon/coupon.service';
 import { NotificationService } from '../../notification/notification.service';
 import { MailService } from '../../../shared/mailer/mail.service';
@@ -168,16 +169,29 @@ describe('Security & IDOR Prevention Integration Spec', () => {
       }),
       updateOne: jest.fn().mockImplementation((filter: any, update: any) => {
         const idStr = filter._id?.toString();
-        if (inMemoryOrders[idStr]) {
-          if (update.status) inMemoryOrders[idStr].status = update.status;
+        const order = inMemoryOrders[idStr];
+        if (order) {
+          if (filter.status && filter.status.$in) {
+            if (!filter.status.$in.includes(order.status)) {
+              return Promise.resolve(null);
+            }
+          }
+          if (update.status) order.status = update.status;
           return Promise.resolve({ modifiedCount: 1 });
         }
-        return Promise.resolve({ modifiedCount: 0 });
+        return Promise.resolve(null);
       }),
     };
 
     entityOrderRepo = {
-      getAll: jest.fn().mockResolvedValue([]),
+      getAll: jest.fn().mockImplementation(() =>
+        Promise.resolve([
+          {
+            _id: new Types.ObjectId(),
+            items: [{ sku: 'SKU-AAA-1', quantity: 1 }],
+          },
+        ]),
+      ),
       updateOne: jest.fn().mockResolvedValue({ modifiedCount: 1 }),
     };
 
@@ -230,20 +244,42 @@ describe('Security & IDOR Prevention Integration Spec', () => {
         OrderFactory,
         ReturnService,
         UserService,
-        { provide: getConnectionToken(), useValue: { startSession: jest.fn() } },
+        {
+          provide: getConnectionToken(),
+          useValue: {
+            client: {
+              topology: {
+                description: {
+                  type: 'Single',
+                  servers: new Map([['localhost:27017', { type: 'Standalone' }]]),
+                },
+              },
+            },
+            startSession: jest.fn(),
+          },
+        },
         { provide: CACHE_MANAGER, useValue: { get: jest.fn(), set: jest.fn(), del: jest.fn() } },
         { provide: MainOrderRepo, useValue: mainOrderRepo },
         { provide: EntityOrderRepo, useValue: entityOrderRepo },
         { provide: InventoryRepo, useValue: inventoryRepo },
+        {
+          provide: StockReservationRepo,
+          useValue: {
+            findActiveByOrderId: jest.fn().mockResolvedValue([
+              { sku: 'SKU-AAA-1', quantity: 1, status: 'RESERVED' },
+            ]),
+            releaseReservationAtomic: jest.fn().mockResolvedValue(true),
+          },
+        },
         { provide: ProductRepo, useValue: { getOne: jest.fn() } },
         { provide: SellingEntityRepo, useValue: { getOne: jest.fn() } },
         { provide: UserRepo, useValue: userRepo },
         { provide: EscrowRepo, useValue: { getOne: jest.fn() } },
         { provide: LedgerRepo, useValue: { create: jest.fn() } },
         { provide: PaymentRepo, useValue: { getOne: jest.fn() } },
+        { provide: PaymentAttemptRepo, useValue: { create: jest.fn(), updateOne: jest.fn(), getOne: jest.fn() } },
         { provide: ReturnRequestRepo, useValue: returnRepo },
         { provide: PaymentContext, useValue: { getAvailablePaymentMethods: jest.fn() } },
-        { provide: CheckoutSagaService, useValue: {} },
         { provide: EventEmitter2, useValue: { emit: jest.fn() } },
         { provide: CouponService, useValue: {} },
         { provide: NotificationService, useValue: { sendNotification: jest.fn() } },
@@ -357,7 +393,7 @@ describe('Security & IDOR Prevention Integration Spec', () => {
       expect(result.success).toBe(true);
       expect(inventoryRepo.releaseStockAtomic).toBeDefined();
       expect(mainOrderRepo.updateOne).toHaveBeenCalledWith(
-        { _id: mockOrder1Id },
+        expect.objectContaining({ _id: mockOrder1Id }),
         { status: MainOrderStatusEnum.CANCELLED },
       );
     });

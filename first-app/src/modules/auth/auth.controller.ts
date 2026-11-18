@@ -25,6 +25,7 @@ import { RateLimiterGuard } from '../../common/guards/rate-limiter.guard';
 import { AuthenticationGuard } from '../../common/guards/authentication.guard';
 import { ResetTokenGuard } from './guards/reset-token.guard';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { ParseObjectIdPipe } from '../../common/pipes/parse-object-id.pipe';
 
 @ApiTags('Authentication')
 @UsePipes(new ValidationPipe({ whitelist: true, transform: true }))
@@ -110,7 +111,7 @@ export class AuthController {
   @ApiOperation({ summary: 'Logout specific session' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Logged out successfully' })
   async logout(
-    @Param('sessionId') sessionId: string,
+    @Param('sessionId', ParseObjectIdPipe) sessionId: string,
     @Body('userId') bodyUserId?: string,
     @Req() req?: any,
   ) {

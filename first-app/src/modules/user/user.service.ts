@@ -142,6 +142,9 @@ export class UserService implements OnApplicationBootstrap {
     if (dto.addresses !== undefined) {
       updateData.addresses = dto.addresses.map((a: string) => a.trim()).filter(Boolean);
     }
+    if (dto.gender !== undefined) {
+      updateData.gender = dto.gender;
+    }
 
     const updatedUser = await this.userRepo.updateOne(
       { _id: objectId },

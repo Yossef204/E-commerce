@@ -16,7 +16,16 @@ export class Brand {
   @Prop({ type: String })
   image?: string;
 
-  @Prop({ type: [mongoose.Schema.Types.ObjectId], ref: 'Category', default: [] })
+  @Prop({
+    type: [mongoose.Schema.Types.ObjectId],
+    ref: 'Category',
+    required: true,
+    validate: {
+      validator: (value: Types.ObjectId[]) =>
+        Array.isArray(value) && value.length >= 1,
+      message: 'At least one category is required',
+    },
+  })
   categoryId: Types.ObjectId[];
 
   @Prop({ type: String })

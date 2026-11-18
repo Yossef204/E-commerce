@@ -4,6 +4,7 @@ import {
   Get,
   Param,
   Post,
+  Query,
   Request,
   UseGuards,
   ForbiddenException,
@@ -27,6 +28,7 @@ import { permissions } from '../../common/decorators/permissions.decorator';
 import { Permission } from '../../common/enums/permission.enum';
 import { RolesEnum } from '../../common/enums/roles';
 import { Public } from '../../common/decorators/public.decorator';
+import { ParseObjectIdPipe } from '../../common/pipes/parse-object-id.pipe';
 
 @ApiTags('Admin Finance & Payments')
 @ApiBearerAuth('JWT-auth')
@@ -56,6 +58,9 @@ export class PaymentController {
     @Body() dto: InitiatePaymobDto,
     @Request() req?: any,
   ) {
+    // SEC-02 & Pre-flight Guard: Reject initiation if order is paid, under manual review, or amount invalid
+    await this.paymentService.validatePaymentInitiation(dto.orderId, dto.amount);
+
     const user = req?.user;
     const enrichedDto: InitiatePaymobDto = {
       ...dto,
@@ -108,6 +113,30 @@ export class PaymentController {
       currency: 'EGP',
       paymentMethods: ['CARD', 'WALLET'],
     };
+  }
+
+  /**
+   * Authoritative Payment Status Query (SEC-03 & Phase 6.1 Hardening)
+   * Strictly requires Authentication and validates order ownership / tenant isolation.
+   */
+  @UseGuards(AuthenticationGuard)
+  @Get('status/:orderIdentifier')
+  @ApiOperation({
+    summary: 'Get authoritative payment and order status',
+    description:
+      'Authoritative read-only endpoint returning confirmed payment status (CAPTURED, PENDING, FAILED) for authenticated owner/tenant',
+  })
+  @ApiParam({
+    name: 'orderIdentifier',
+    description: 'Internal orderNumber, MainOrder _id, or provider transactionId',
+  })
+  public async getPaymentStatus(
+    @Param('orderIdentifier') orderIdentifier: string,
+    @Query('attemptId') attemptId?: string,
+    @Request() req?: any,
+  ) {
+    const user = req?.user;
+    return this.paymentService.getPaymentStatus(orderIdentifier, user, { attemptId });
   }
 
   @UseGuards(AuthenticationGuard)
@@ -194,7 +223,7 @@ export class PaymentController {
   @ApiParam({ name: 'sellingEntityId', description: 'Vendor entity ID' })
   @ApiResponse({ status: 200, description: 'Financial summary returned' })
   public async getSellerFinancialSummary(
-    @Param('sellingEntityId') sellingEntityId: string,
+    @Param('sellingEntityId', ParseObjectIdPipe) sellingEntityId: string,
     @Request() req?: any,
   ) {
     if (req?.user) {

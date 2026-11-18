@@ -15,6 +15,9 @@ import { PaymentFactory } from './factory/payment.factory';
 
 import { PaymentWebhookController } from './payment-webhook.controller';
 import { SharedPaymentModule } from '../../shared/payment/shared-payment.module';
+import { PaymentOutboxService } from './payment-outbox.service';
+import { DuplicateCaptureRefundService } from './duplicate-capture-refund.service';
+import { PaymentReconciliationService } from './payment-reconciliation.service';
 
 @Module({
   imports: [
@@ -30,7 +33,20 @@ import { SharedPaymentModule } from '../../shared/payment/shared-payment.module'
     JwtModule,
   ],
   controllers: [PaymentController, PaymentWebhookController],
-  providers: [PaymentService, PaymentFactory, PaymobService],
-  exports: [PaymentService, PaymobService],
+  providers: [
+    PaymentService,
+    PaymentFactory,
+    PaymobService,
+    PaymentOutboxService,
+    DuplicateCaptureRefundService,
+    PaymentReconciliationService,
+  ],
+  exports: [
+    PaymentService,
+    PaymobService,
+    PaymentOutboxService,
+    DuplicateCaptureRefundService,
+    PaymentReconciliationService,
+  ],
 })
 export class PaymentModule {}

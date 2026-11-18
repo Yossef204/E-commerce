@@ -10,7 +10,7 @@ export class Category {
   @Prop({ type: String, required: true, trim: true, unique: true })
   name: string;
 
-  @Prop({ type: String, required: true, lowercase: true, trim: true })
+  @Prop({ type: String, required: true, lowercase: true, trim: true, unique: true })
   slug: string;
 
   @Prop({ type: String })

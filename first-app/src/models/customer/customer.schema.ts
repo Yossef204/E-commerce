@@ -9,7 +9,7 @@ export class Customer {
   @Prop({ type: String })
   address: string;
 
-  @Prop({ type: Number, enum: GenderEnum, default: GenderEnum.male })
+  @Prop({ type: String, enum: Object.values(GenderEnum), default: GenderEnum.male })
   gender: GenderEnum;
 }
 

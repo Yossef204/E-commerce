@@ -358,10 +358,10 @@ describe('AuthService', () => {
   });
 
   describe('generateTokens & Fail-Open Redis Integration', () => {
-    it('should retrieve tokenVersion from Redis when cache is responsive', async () => {
+    it('should retrieve tokenVersion from authoritative user doc and synchronize cache', async () => {
       cacheManager.get.mockResolvedValue('5');
 
-      const result = await service.generateTokens(mockUser);
+      const result = await service.generateTokens({ ...mockUser, tokenVersion: 5 });
 
       expect(result.tokenVersion).toBe(5);
       expect(jwtService.signAsync).toHaveBeenCalledWith(
@@ -398,7 +398,7 @@ describe('AuthService', () => {
         permissions: ['product.read', 'product.create', 'order.read'],
       };
 
-      const result = await service.generateTokens(mockUser, extraPayload);
+      const result = await service.generateTokens({ ...mockUser, tokenVersion: 2 }, extraPayload);
 
       expect(result.tokenVersion).toBe(2);
       expect(jwtService.signAsync).toHaveBeenCalledWith(

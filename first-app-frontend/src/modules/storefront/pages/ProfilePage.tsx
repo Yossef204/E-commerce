@@ -44,6 +44,7 @@ export const ProfilePage: React.FC = () => {
   const [userName, setUserName] = useState('');
   const [email, setEmail] = useState('');
   const [phoneNumber, setPhoneNumber] = useState('');
+  const [gender, setGender] = useState<'male' | 'female'>('male');
   const [addresses, setAddresses] = useState<string[]>([]);
   const [newAddressInput, setNewAddressInput] = useState('');
 
@@ -69,6 +70,7 @@ export const ProfilePage: React.FC = () => {
       setUserName(user.userName || '');
       setEmail(user.email || '');
       setPhoneNumber(user.phoneNumber || '');
+      setGender(user.gender === 'female' ? 'female' : 'male');
       setAddresses(user.addresses || (user.address ? [user.address] : []));
       setOrders(data.orders || []);
     } catch (err: any) {
@@ -87,6 +89,7 @@ export const ProfilePage: React.FC = () => {
       const res = await apiClient.patch('/users/profile', {
         userName: userName.trim(),
         phoneNumber: phoneNumber.trim(),
+        gender,
       });
 
       const updatedUser = res.data?.data?.user || res.data?.user;
@@ -335,6 +338,36 @@ export const ProfilePage: React.FC = () => {
                       className="w-full pr-10 pl-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white text-xs text-slate-800"
                     />
                     <Phone className="w-4 h-4 text-slate-400 absolute right-3 top-3" />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    الجنس
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setGender('male')}
+                      className={`py-2 px-3 rounded-xl border text-xs font-medium transition-all ${
+                        gender === 'male'
+                          ? 'border-blue-600 bg-blue-50 text-blue-700 font-bold ring-1 ring-blue-500'
+                          : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      ذكر
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setGender('female')}
+                      className={`py-2 px-3 rounded-xl border text-xs font-medium transition-all ${
+                        gender === 'female'
+                          ? 'border-blue-600 bg-blue-50 text-blue-700 font-bold ring-1 ring-blue-500'
+                          : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      أنثى
+                    </button>
                   </div>
                 </div>
               </div>

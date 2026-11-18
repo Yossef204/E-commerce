@@ -34,8 +34,23 @@ export class Payment {
   @Prop({ required: true, type: String })
   transactionId: string;
 
+  @Prop({ type: String, required: false })
+  providerOrderId?: string;
+
+  @Prop({ type: String, required: false })
+  providerTransactionId?: string;
+
+  @Prop({ type: String, required: false })
+  activeAttemptId?: string;
+
   @Prop({ required: true, type: String, unique: true })
   idempotencyKey: string;
+
+  @Prop({ type: Array, default: [] })
+  duplicateCaptures?: any[];
+
+  @Prop({ type: Object, default: {} })
+  providerMetadata?: Record<string, any>;
 }
 
 export const PaymentSchema = SchemaFactory.createForClass(Payment);

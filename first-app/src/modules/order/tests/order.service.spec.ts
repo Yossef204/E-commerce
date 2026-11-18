@@ -21,6 +21,8 @@ import { CouponService } from '../../coupon/coupon.service';
 import { NotificationService } from '../../notification/notification.service';
 import { MailService } from '../../../shared/mailer/mail.service';
 
+import { StockReservationRepo } from '../../../models/inventory/stock-reservation.repository';
+import { PaymentAttemptRepo } from '../../../models/payment/payment-attempt.repository';
 import { MainOrder } from '../../../models/order/main-order.schema';
 import { EntityOrder } from '../../../models/order/entity-order.schema';
 import { Product } from '../../../models/product/product.schema';
@@ -37,6 +39,7 @@ describe('OrderService', () => {
   let mainOrderRepo: any;
   let entityOrderRepo: any;
   let inventoryRepo: any;
+  let stockReservationRepo: any;
   let productRepo: any;
   let sellingEntityRepo: any;
   let userRepo: any;
@@ -62,6 +65,7 @@ describe('OrderService', () => {
       topology: {
         description: {
           type: 'Single',
+          servers: new Map([['localhost:27017', { type: 'Standalone' }]]),
         },
       },
     },
@@ -179,6 +183,23 @@ describe('OrderService', () => {
       emit: jest.fn(),
     };
 
+    stockReservationRepo = {
+      create: jest.fn().mockImplementation((d) => Promise.resolve({ _id: new Types.ObjectId(), ...d })),
+      findActiveByOrderId: jest.fn().mockResolvedValue([
+        { sku: 'SKU-ITEM-1', quantity: 2, status: 'RESERVED' },
+      ]),
+      commitReservationAtomic: jest.fn().mockResolvedValue({ status: 'COMMITTED' }),
+      releaseReservationAtomic: jest.fn().mockResolvedValue(true),
+    };
+
+    const paymentAttemptRepo = {
+      create: jest.fn().mockImplementation((d) => Promise.resolve({ _id: new Types.ObjectId(), ...d })),
+      updateOne: jest.fn().mockResolvedValue({ matchedCount: 1, modifiedCount: 1 }),
+      getOne: jest.fn(),
+      findByMerchantReference: jest.fn(),
+      findByProviderOrderId: jest.fn(),
+    };
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         OrderService,
@@ -188,6 +209,8 @@ describe('OrderService', () => {
         { provide: MainOrderRepo, useValue: mainOrderRepo },
         { provide: EntityOrderRepo, useValue: entityOrderRepo },
         { provide: InventoryRepo, useValue: inventoryRepo },
+        { provide: StockReservationRepo, useValue: stockReservationRepo },
+        { provide: PaymentAttemptRepo, useValue: paymentAttemptRepo },
         { provide: ProductRepo, useValue: productRepo },
         { provide: SellingEntityRepo, useValue: sellingEntityRepo },
         { provide: UserRepo, useValue: userRepo },
@@ -505,6 +528,10 @@ describe('OrderService', () => {
         },
       ]);
 
+      stockReservationRepo.findActiveByOrderId.mockResolvedValue([
+        { sku: 'SKU-COD', quantity: 1, status: 'RESERVED' },
+      ]);
+
       // Cache indicates 4 attempts already made
       cacheManager.get.mockResolvedValue(
         JSON.stringify({
@@ -525,7 +552,7 @@ describe('OrderService', () => {
         `cod_otp:orderId:${mockMainOrderId.toString()}`,
       );
       expect(mainOrderRepo.updateOne).toHaveBeenCalledWith(
-        { _id: mockMainOrderId },
+        { _id: mockMainOrderId, status: MainOrderStatusEnum.PENDING_COD_VERIFICATION },
         { status: MainOrderStatusEnum.CANCELLED },
       );
       expect(entityOrderRepo.updateOne).toHaveBeenCalledWith(
@@ -548,7 +575,12 @@ describe('OrderService', () => {
         {
           _id: mockEntityOrderIdA,
           sellingEntityId: mockVendorAId,
+          items: [{ sku: 'SKU-COD', quantity: 1 }],
         },
+      ]);
+
+      stockReservationRepo.findActiveByOrderId.mockResolvedValue([
+        { sku: 'SKU-COD', quantity: 1, status: 'RESERVED' },
       ]);
 
       cacheManager.get.mockResolvedValue(
@@ -572,7 +604,7 @@ describe('OrderService', () => {
         `cod_otp:orderId:${mockMainOrderId.toString()}`,
       );
       expect(mainOrderRepo.updateOne).toHaveBeenCalledWith(
-        { _id: mockMainOrderId },
+        { _id: mockMainOrderId, status: MainOrderStatusEnum.PENDING_COD_VERIFICATION },
         { status: MainOrderStatusEnum.CONFIRMED },
       );
       expect(entityOrderRepo.updateOne).toHaveBeenCalledWith(

@@ -15,7 +15,11 @@ export interface IMainOrder {
   _id?: Types.ObjectId;
   customerId: Types.ObjectId;
   orderNumber: string;
+  subtotal?: number;
+  shippingFee?: number;
+  tax?: number;
   totalAmount: number;
+  discountAmount?: number;
   status: MainOrderStatusEnum;
   idempotencyKey: string;
   shippingAddress: string;

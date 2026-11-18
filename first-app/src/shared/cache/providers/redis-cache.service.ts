@@ -1,10 +1,10 @@
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { Cache } from 'cache-manager';
-import { ICacheService } from '../interfaces/cache-service.interface';
+import { ICache } from '../interfaces/cache-service.interface';
 
 @Injectable()
-export class RedisCacheService implements ICacheService {
+export class RedisCacheService implements ICache {
   private readonly logger = new Logger(RedisCacheService.name);
   private readonly TIMEOUT_MS = 1500; // مهلة أقصاها ثانية ونصف لأي عملية كاش
 
@@ -21,7 +21,10 @@ export class RedisCacheService implements ICacheService {
     return Promise.race([
       promise,
       new Promise<T>((_, reject) =>
-        setTimeout(() => reject(new Error(`Cache ${operation} timed out after ${this.TIMEOUT_MS}ms`)), this.TIMEOUT_MS),
+        setTimeout(
+          () => reject(new Error(`Cache ${operation} timed out after ${this.TIMEOUT_MS}ms`)),
+          this.TIMEOUT_MS,
+        ),
       ),
     ]);
   }
@@ -37,10 +40,18 @@ export class RedisCacheService implements ICacheService {
     }
   }
 
+  /**
+   * Sets a value in the cache according to the ICache contract (TTL in SECONDS).
+   * Converts seconds to milliseconds for the underlying cache-manager instance.
+   * If ttlSeconds is omitted or null, passes undefined to preserve store defaults.
+   */
   async set(key: string, value: any, ttlSeconds?: number): Promise<void> {
     if (!this.cacheManager) return;
     try {
-      const ttlMs = ttlSeconds !== undefined && ttlSeconds !== null ? ttlSeconds * 1000 : undefined;
+      const ttlMs =
+        ttlSeconds !== undefined && ttlSeconds !== null
+          ? ttlSeconds * 1000
+          : undefined;
       await this.withTimeout(this.cacheManager.set(key, value, ttlMs), `set(${key})`);
     } catch (err: any) {
       this.logger.warn(`Cache set failed/timed out for "${key}": ${err?.message || err}`);

@@ -34,9 +34,11 @@ import { VendorOrdersPage } from './modules/vendor/pages/VendorOrdersPage';
 import { VendorCouponsPage } from './modules/vendor/pages/VendorCouponsPage';
 import { VendorPayoutsPage } from './modules/vendor/pages/VendorPayoutsPage';
 import { VendorReturnsPage } from './modules/vendor/pages/VendorReturnsPage';
+import { VendorVerificationPage } from './modules/vendor/pages/VendorVerificationPage';
 
 import { AdminDashboardPage } from './modules/admin/pages/AdminDashboardPage';
 import { EntityApprovalsPage } from './modules/admin/pages/EntityApprovalsPage';
+import { AdminKycReviewPage } from './modules/admin/pages/AdminKycReviewPage';
 import { ProductModerationPage } from './modules/admin/pages/ProductModerationPage';
 import { AdminFinancePage } from './modules/admin/pages/AdminFinancePage';
 import { PermissionsPage } from './modules/admin/pages/PermissionsPage';
@@ -99,8 +101,21 @@ export const App: React.FC = () => {
             <Route path="payouts" element={<VendorPayoutsPage />} />
             <Route path="finance" element={<VendorPayoutsPage />} />
             <Route path="wallet" element={<VendorPayoutsPage />} />
+            <Route path="verification" element={<VendorVerificationPage />} />
+            <Route path="kyc" element={<VendorVerificationPage />} />
           </Route>
 
+          <Route
+            path="/vendor/verification"
+            element={
+              <ProtectedRoute allowedRoles={['SELLER', 'COMPANY_ADMIN', 'seller', 'company_admin', 'SUPER_ADMIN', 'super_admin']}>
+                <VendorVerificationPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route path="/vendor/kyc" element={<Navigate to="/vendor/verification" replace />} />
+          <Route path="/seller/verification" element={<Navigate to="/vendor/verification" replace />} />
+          <Route path="/seller/kyc" element={<Navigate to="/vendor/verification" replace />} />
           <Route path="/seller/dashboard" element={<Navigate to="/vendor/dashboard" replace />} />
           <Route path="/seller" element={<Navigate to="/vendor/dashboard" replace />} />
           <Route path="/seller/finance" element={<Navigate to="/vendor/payouts" replace />} />
@@ -118,6 +133,18 @@ export const App: React.FC = () => {
             <Route index element={<AdminDashboardPage />} />
             <Route path="categories" element={<AdminCategoriesPage />} />
             <Route path="entities" element={<EntityApprovalsPage />} />
+            <Route
+              path="kyc-review"
+              element={
+                <ProtectedRoute
+                  allowedRoles={['super_admin', 'SUPER_ADMIN', 'superadmin']}
+                  requiredPermissions={['verification_document.review']}
+                >
+                  <AdminKycReviewPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route path="verification" element={<Navigate to="/admin/kyc-review" replace />} />
             <Route path="products" element={<ProductModerationPage />} />
             <Route path="permissions" element={<PermissionsPage />} />
             <Route path="finance" element={<AdminFinancePage />} />

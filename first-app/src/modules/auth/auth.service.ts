@@ -35,6 +35,7 @@ import { SessionRepo } from '../../models/session/session.repository';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { RolesEnum } from '../../common/enums/roles';
+import { GenderEnum } from '../../common/enums/gender';
 import { AccountStatusEnum } from '../../common/enums/account-status';
 import { EntityStatusEnum } from '../../common/enums/entity-status.enum';
 import { EntityTypeEnum } from '../../common/enums/entity-type.enum';
@@ -202,13 +203,16 @@ export class AuthService {
     }
 
     // Unapproved merchant (PENDING_APPROVAL, REJECTED, SUSPENDED, DEACTIVATED):
-    // strictly onboarding permissions only (no product.*, order.*, inventory.*, payout.*)
+    // strictly onboarding and verification permissions only (no product.*, order.*, inventory.*, payout.*)
     return [
       'profile.read',
       'profile.read_own',
       'profile.update_own',
       'entity.read_own',
       'selling_entity.read_own',
+      'file.upload',
+      'verification_document.read',
+      'verification_document.upload',
     ];
   }
 
@@ -246,7 +250,7 @@ export class AuthService {
   }
 
   async register(registerAuthDto: RegisterAuthDto ) {
-    const { userName, email, password, phoneNumber } = registerAuthDto;
+    const { userName, email, password, phoneNumber, gender } = registerAuthDto;
 
     const existingUser = await this.userRepo.getOne({
       email: email.toLowerCase(),
@@ -268,6 +272,7 @@ export class AuthService {
       email: email.toLowerCase(),
       phoneNumber,
       password: hashedPassword,
+      gender: gender || GenderEnum.male,
       role: userRole,
       status: AccountStatusEnum.ACTIVE,
       isEmailVerified: false,
@@ -321,6 +326,7 @@ export class AuthService {
       description,
       taxOrCommercialNumber,
       documentUrl,
+      gender,
     } = dto;
 
     // 1. فحص عدم تكرار البريد التجاري
@@ -390,6 +396,7 @@ export class AuthService {
       email: email.toLowerCase(),
       phoneNumber,
       password: hashedPassword,
+      gender: gender || GenderEnum.male,
       role: normalizedRole,
       status: AccountStatusEnum.ACTIVE,
       isEmailVerified: false,

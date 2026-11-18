@@ -20,6 +20,7 @@ import { Permission } from '../../common/enums/permission.enum';
 import { Public } from '../../common/decorators/public.decorator';
 import { Auditable } from '../../common/decorators/auditable.decorator';
 import { AuditActionEnum } from '../../common/enums/audit-action.enum';
+import { ParseObjectIdPipe } from '../../common/pipes/parse-object-id.pipe';
 
 @ApiTags('Categories')
 @ApiBearerAuth('JWT-auth')
@@ -58,7 +59,7 @@ export class CategoryController {
   @Get(':id')
   @ApiOperation({ summary: 'Get category by ID' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Category details' })
-  async findOne(@Param('id') id: string) {
+  async findOne(@Param('id', ParseObjectIdPipe) id: string) {
     return await this.categoryService.findOne(id);
   }
 
@@ -69,7 +70,7 @@ export class CategoryController {
   @ApiOperation({ summary: 'Update category (Admin only)' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Category updated' })
   async update(
-    @Param('id') id: string,
+    @Param('id', ParseObjectIdPipe) id: string,
     @Body() updateCategoryDto: UpdateCategoryDto,
   ) {
     const updated = await this.categoryService.update(id, updateCategoryDto);
@@ -86,7 +87,7 @@ export class CategoryController {
   @Delete(':id')
   @ApiOperation({ summary: 'Delete category (Admin only)' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Category deleted' })
-  async remove(@Param('id') id: string) {
+  async remove(@Param('id', ParseObjectIdPipe) id: string) {
     return await this.categoryService.remove(id);
   }
 }

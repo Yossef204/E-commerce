@@ -136,7 +136,8 @@ describe('ReturnService', () => {
       client: {
         topology: {
           description: {
-            type: 'Single',
+            type: 'ReplicaSetWithPrimary',
+            setName: 'rs0',
           },
         },
       },
@@ -463,7 +464,7 @@ describe('ReturnService', () => {
           currency: 'EGP',
           status: LedgerEntryStatusEnum.SETTLED,
         }),
-        undefined,
+        expect.anything(),
       );
 
       // Commission reversal entry: 30 back to seller credit
@@ -474,7 +475,7 @@ describe('ReturnService', () => {
           type: LedgerEntryTypeEnum.CREDIT,
           amount: 30,
         }),
-        undefined,
+        expect.anything(),
       );
     });
 
@@ -503,7 +504,7 @@ describe('ReturnService', () => {
       expect(inventoryRepo.restockAtomic).toHaveBeenCalledWith(
         'KB-RGB-01',
         2,
-        undefined,
+        expect.anything(),
       );
     });
 
@@ -542,7 +543,7 @@ describe('ReturnService', () => {
       expect(paymentService.refundOriginalPayment).toHaveBeenCalledWith(
         mockMainOrderId,
         300,
-        undefined,
+        expect.anything(),
       );
 
       // 2. WALLET_CREDIT method
@@ -560,7 +561,7 @@ describe('ReturnService', () => {
       expect(paymentService.creditCustomerWallet).toHaveBeenCalledWith(
         mockCustomerId,
         300,
-        undefined,
+        expect.anything(),
       );
     });
 
@@ -585,7 +586,7 @@ describe('ReturnService', () => {
             refundedAt: expect.any(Date),
           },
         },
-        undefined,
+        expect.anything(),
       );
 
       expect(eventEmitter.emit).toHaveBeenCalledWith(

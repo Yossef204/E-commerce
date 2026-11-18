@@ -3,6 +3,7 @@ import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { Document, Types } from 'mongoose';
 import { RolesEnum } from '../../common/enums/roles';
 import { AccountStatusEnum } from '../../common/enums/account-status';
+import { GenderEnum } from '../../common/enums/gender';
 
 export type TUser = User & Document;
 
@@ -21,6 +22,13 @@ export class User {
 
   @Prop({ type: [String], default: [] })
   addresses: string[];
+
+  @Prop({
+    type: String,
+    enum: Object.values(GenderEnum),
+    default: GenderEnum.male,
+  })
+  gender?: GenderEnum;
 
   @Prop({
     type: String,
@@ -69,6 +77,19 @@ export class User {
     index: true,
   })
   sellingEntityId?: Types.ObjectId;
+
+  @Prop({
+    type: {
+      isVerified: { type: Boolean, default: false },
+      verifiedAt: { type: Date, default: null },
+    },
+    default: { isVerified: false, verifiedAt: null },
+    _id: false,
+  })
+  sellerProfile?: {
+    isVerified?: boolean;
+    verifiedAt?: Date | null;
+  };
 
   @Prop({ type: Number, default: 1 })
   tokenVersion: number;

@@ -24,6 +24,7 @@ import { Permission } from '../../common/enums/permission.enum';
 import { RolesEnum } from '../../common/enums/roles';
 import { Auditable } from '../../common/decorators/auditable.decorator';
 import { AuditActionEnum } from '../../common/enums/audit-action.enum';
+import { ParseObjectIdPipe } from '../../common/pipes/parse-object-id.pipe';
 
 @ApiTags('Selling Entities')
 @ApiBearerAuth('JWT-auth')
@@ -72,7 +73,7 @@ export class SellingEntityController {
   @ApiParam({ name: 'id', description: 'Selling Entity ID' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Merchant status updated' })
   async updateStatus(
-    @Param('id') id: string,
+    @Param('id', ParseObjectIdPipe) id: string,
     @Body() updateStatusDto: UpdateEntityStatusDto,
   ) {
     return this.sellingEntityService.updateStatus(id, updateStatusDto);
@@ -84,7 +85,7 @@ export class SellingEntityController {
   @ApiOperation({ summary: 'Get merchant profile' })
   @ApiParam({ name: 'ownerId', description: 'Primary Owner User ID' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Merchant profile returned' })
-  async getProfile(@Req() req: any, @Param('ownerId') ownerId: string) {
+  async getProfile(@Req() req: any, @Param('ownerId', ParseObjectIdPipe) ownerId: string) {
     const role = (req.user?.role || '').toLowerCase();
     const isSuperAdmin =
       role === 'admin' ||
@@ -103,7 +104,7 @@ export class SellingEntityController {
   @ApiOperation({ summary: 'Get merchant operational metrics' })
   @ApiParam({ name: 'id', description: 'Selling Entity ID' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Dashboard metrics returned' })
-  async getDashboardMetrics(@Param('id') id: string, @Req() req?: any) {
+  async getDashboardMetrics(@Param('id', ParseObjectIdPipe) id: string, @Req() req?: any) {
     if (req?.user) {
       const role = (req.user.role || '').toLowerCase();
       const isSuperAdmin =

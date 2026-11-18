@@ -99,6 +99,10 @@ export const LEGACY_PERMISSION_MAP: Readonly<Record<string, Permission | null>> 
   'company.profile_update': Permission.SELLING_ENTITY_UPDATE_OWN,
   'entity.manage': Permission.SELLING_ENTITY_UPDATE_OWN,
   'returns.read': Permission.RETURN_READ_OWN,
+  'verification_documents.read': Permission.VERIFICATION_DOCUMENT_READ,
+  'verification_documents.upload': Permission.VERIFICATION_DOCUMENT_UPLOAD,
+  'verification_documents.review': Permission.VERIFICATION_DOCUMENT_REVIEW,
+  'files.upload': Permission.FILE_UPLOAD,
 };
 
 /**
@@ -147,6 +151,9 @@ export const DEFAULT_SELLER_PERMISSIONS: Permission[] = [
   Permission.BRAND_CREATE_OWN,
   Permission.BRAND_UPDATE_OWN,
   Permission.BRAND_DELETE_OWN,
+  Permission.FILE_UPLOAD,
+  Permission.VERIFICATION_DOCUMENT_READ,
+  Permission.VERIFICATION_DOCUMENT_UPLOAD,
 ];
 
 export const DEFAULT_COMPANY_ADMIN_PERMISSIONS: Permission[] = [
@@ -154,25 +161,28 @@ export const DEFAULT_COMPANY_ADMIN_PERMISSIONS: Permission[] = [
   Permission.SELLING_ENTITY_UPDATE_OWN,
   Permission.COMPANY_READ,
   Permission.COMPANY_UPDATE,
+  Permission.FILE_UPLOAD,
+  Permission.VERIFICATION_DOCUMENT_READ,
+  Permission.VERIFICATION_DOCUMENT_UPLOAD,
 ];
 
 export const DEFAULT_SUPER_ADMIN_PERMISSIONS: Permission[] = Array.from(
   new Set(Object.values(Permission)),
 );
 
+export const DEFAULT_ADMIN_PERMISSIONS: Permission[] = DEFAULT_SUPER_ADMIN_PERMISSIONS;
+
 export function getDefaultPermissionsForRole(
   role: RolesEnum | string,
 ): Permission[] {
   const normalizedRole = (role || '').toLowerCase();
   switch (normalizedRole) {
+    case 'admin':
     case 'super_admin':
     case 'superadmin':
-    case RolesEnum.SUPER_ADMIN.toLowerCase():
-      return DEFAULT_SUPER_ADMIN_PERMISSIONS;
-    case 'admin':
     case RolesEnum.ADMIN.toLowerCase():
-      // Platform staff (موظف المنصة): Granular permissions from database
-      return [];
+    case RolesEnum.SUPER_ADMIN.toLowerCase():
+      return DEFAULT_ADMIN_PERMISSIONS;
     case RolesEnum.COMPANY_ADMIN.toLowerCase():
     case 'company_admin':
       return DEFAULT_COMPANY_ADMIN_PERMISSIONS;

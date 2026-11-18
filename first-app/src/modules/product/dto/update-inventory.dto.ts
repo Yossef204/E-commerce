@@ -1,11 +1,17 @@
-import { IsIn, IsNotEmpty, IsNumber, IsString, Min } from 'class-validator';
+import {
+  IsIn,
+  IsInt,
+  IsNotEmpty,
+  IsString,
+  Min,
+} from 'class-validator';
 
 export class UpdateInventoryDto {
   @IsString()
   @IsNotEmpty()
   sku: string;
 
-  @IsNumber()
+  @IsInt()
   @Min(0)
   quantity: number;
 

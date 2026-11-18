@@ -1,6 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
@@ -97,6 +98,7 @@ describe('ProductService', () => {
         }),
       ),
       deleteOne: jest.fn().mockResolvedValue({ deletedCount: 1 }),
+      deleteMany: jest.fn().mockResolvedValue({ deletedCount: 1 }),
       model: {
         find: jest.fn().mockReturnThis(),
         findById: jest.fn().mockReturnThis(),
@@ -108,6 +110,7 @@ describe('ProductService', () => {
 
     inventoryRepo = {
       getOne: jest.fn().mockResolvedValue(null),
+      getAll: jest.fn().mockResolvedValue([]),
       create: jest.fn().mockImplementation((data) =>
         Promise.resolve({
           _id: mockInventoryId,
@@ -120,8 +123,14 @@ describe('ProductService', () => {
           ...update,
         }),
       ),
+      deleteOne: jest.fn().mockResolvedValue({ deletedCount: 1 }),
+      deleteMany: jest.fn().mockResolvedValue({ deletedCount: 1 }),
+      addStockAtomic: jest.fn().mockResolvedValue({ modifiedCount: 1 }),
+      setStockAtomic: jest.fn().mockResolvedValue({ modifiedCount: 1 }),
+      restockAtomic: jest.fn().mockResolvedValue({ matchedCount: 1, modifiedCount: 1 }),
       reserveStockAtomic: jest.fn().mockResolvedValue(true),
-      releaseStockAtomic: jest.fn().mockResolvedValue(true),
+      releaseStockAtomic: jest.fn().mockResolvedValue({ modifiedCount: 1 }),
+      commitStockAtomic: jest.fn().mockResolvedValue({ modifiedCount: 1 }),
     };
 
     sellingEntityRepo = {
@@ -237,6 +246,73 @@ describe('ProductService', () => {
 
       expect(productRepo.create).not.toHaveBeenCalled();
     });
+
+    it('should throw ConflictException if duplicate SKUs are present in the creation request', async () => {
+      sellingEntityRepo.getOne.mockResolvedValue(mockSellingEntity);
+      categoryRepo.getOne.mockResolvedValue(mockCategory);
+      brandRepo.getOne.mockResolvedValue(mockBrand);
+
+      const dto: CreateProductDto = {
+        title: 'Alpha Wireless Earbuds',
+        categoryId: mockCategoryId.toString(),
+        brandId: mockBrandId.toString(),
+        price: 299,
+        variants: [
+          { sku: 'DUP-SKU-1', price: 100, initialStock: 10 },
+          { sku: 'DUP-SKU-1', price: 120, initialStock: 15 },
+        ],
+      };
+
+      await expect(
+        service.createProduct(mockSellerUser, dto),
+      ).rejects.toThrow(ConflictException);
+
+      expect(productRepo.create).not.toHaveBeenCalled();
+    });
+
+    it('should roll back product and inventories if inventory creation throws', async () => {
+      sellingEntityRepo.getOne.mockResolvedValue(mockSellingEntity);
+      categoryRepo.getOne.mockResolvedValue(mockCategory);
+      brandRepo.getOne.mockResolvedValue(mockBrand);
+      inventoryRepo.getOne.mockResolvedValue(null);
+      inventoryRepo.create.mockRejectedValueOnce(
+        new Error('Mongo connection error'),
+      );
+
+      const dto: CreateProductDto = {
+        title: 'Alpha Wireless Earbuds',
+        categoryId: mockCategoryId.toString(),
+        brandId: mockBrandId.toString(),
+        price: 299,
+        variants: [{ sku: 'ROLLBACK-SKU-1', price: 100, initialStock: 10 }],
+      };
+
+      await expect(
+        service.createProduct(mockSellerUser, dto),
+      ).rejects.toThrow('Mongo connection error');
+
+      expect(inventoryRepo.deleteMany).toHaveBeenCalledWith({
+        productId: mockProductId,
+      });
+      expect(productRepo.deleteOne).toHaveBeenCalledWith({
+        _id: mockProductId,
+      });
+    });
+
+    it('should reject if seller attempts to create product with different sellingEntityId', async () => {
+      const dto: CreateProductDto = {
+        title: 'Alpha Wireless Earbuds',
+        categoryId: mockCategoryId.toString(),
+        sellingEntityId: mockOtherEntityId.toString(),
+        price: 299,
+      };
+
+      await expect(
+        service.createProduct(mockSellerUser, dto),
+      ).rejects.toThrow(ForbiddenException);
+
+      expect(productRepo.create).not.toHaveBeenCalled();
+    });
   });
 
   describe('Ownership & Scoping (assertProductOwnership)', () => {
@@ -333,12 +409,12 @@ describe('ProductService', () => {
       expect(result.success).toBe(true);
       expect(productRepo.updateOne).toHaveBeenCalledWith(
         { _id: mockProductId },
-        expect.objectContaining({
-          approvalStatus: ProductApprovalStatusEnum.APPROVED,
-          isActive: true,
-          status: 'ACTIVE',
-          rejectionReason: null,
-        }),
+        {
+          $set: {
+            approvalStatus: ProductApprovalStatusEnum.APPROVED,
+            rejectionReason: null,
+          },
+        },
       );
       expect(eventEmitter.emit).toHaveBeenCalledWith(
         'product.approval_updated',
@@ -363,12 +439,12 @@ describe('ProductService', () => {
       expect(result.success).toBe(true);
       expect(productRepo.updateOne).toHaveBeenCalledWith(
         { _id: mockProductId },
-        expect.objectContaining({
-          approvalStatus: ProductApprovalStatusEnum.REJECTED,
-          rejectionReason: 'Invalid certification documents provided',
-          isActive: false,
-          status: 'INACTIVE',
-        }),
+        {
+          $set: {
+            approvalStatus: ProductApprovalStatusEnum.REJECTED,
+            rejectionReason: 'Invalid certification documents provided',
+          },
+        },
       );
       expect(eventEmitter.emit).toHaveBeenCalledWith(
         'product.approval_updated',
@@ -401,6 +477,7 @@ describe('ProductService', () => {
       sku: 'EAR-BLK-01',
       availableStock: 20,
       reservedStock: 0,
+      __v: 1,
     };
 
     const linkedProduct = {
@@ -408,8 +485,10 @@ describe('ProductService', () => {
       sellingEntityId: mockSellerEntityId,
     };
 
-    it('should update stock for a specific SKU/variant successfully', async () => {
-      inventoryRepo.getOne.mockResolvedValue(existingInventory);
+    it('should update stock for a specific SKU/variant successfully with ADD operation atomically', async () => {
+      inventoryRepo.getOne
+        .mockResolvedValueOnce(existingInventory)
+        .mockResolvedValueOnce({ ...existingInventory, availableStock: 35 });
       productRepo.getOne.mockResolvedValue(linkedProduct);
 
       const result = await service.updateInventoryStock(mockSellerUser, {
@@ -418,9 +497,9 @@ describe('ProductService', () => {
         operation: 'ADD',
       });
 
-      expect(inventoryRepo.updateOne).toHaveBeenCalledWith(
-        { _id: mockInventoryId },
-        { availableStock: 35 },
+      expect(inventoryRepo.addStockAtomic).toHaveBeenCalledWith(
+        mockInventoryId,
+        15,
       );
       expect(eventEmitter.emit).toHaveBeenCalledWith(
         'inventory.stock_updated',
@@ -430,6 +509,40 @@ describe('ProductService', () => {
         }),
       );
       expect(result.data).toBeDefined();
+    });
+
+    it('should update stock for a specific SKU/variant successfully with SET operation atomically', async () => {
+      inventoryRepo.getOne
+        .mockResolvedValueOnce(existingInventory)
+        .mockResolvedValueOnce({ ...existingInventory, availableStock: 50 });
+      productRepo.getOne.mockResolvedValue(linkedProduct);
+
+      const result = await service.updateInventoryStock(mockSellerUser, {
+        sku: 'EAR-BLK-01',
+        quantity: 50,
+        operation: 'SET',
+      });
+
+      expect(inventoryRepo.setStockAtomic).toHaveBeenCalledWith(
+        mockInventoryId,
+        1,
+        50,
+      );
+      expect(result.data.availableStock).toBe(50);
+    });
+
+    it('should throw ConflictException if concurrent modification happens during SET operation', async () => {
+      inventoryRepo.getOne.mockResolvedValue(existingInventory);
+      productRepo.getOne.mockResolvedValue(linkedProduct);
+      inventoryRepo.setStockAtomic.mockResolvedValue({ modifiedCount: 0 });
+
+      await expect(
+        service.updateInventoryStock(mockSellerUser, {
+          sku: 'EAR-BLK-01',
+          quantity: 50,
+          operation: 'SET',
+        }),
+      ).rejects.toThrow(ConflictException);
     });
 
     it('should throw BadRequestException on negative stock values', async () => {
@@ -444,7 +557,92 @@ describe('ProductService', () => {
         }),
       ).rejects.toThrow(BadRequestException);
 
-      expect(inventoryRepo.updateOne).not.toHaveBeenCalled();
+      expect(inventoryRepo.addStockAtomic).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('deleteProduct', () => {
+    const existingProduct = {
+      _id: mockProductId,
+      sellingEntityId: mockSellerEntityId,
+    };
+
+    it('should delete product and cleanup associated inventories', async () => {
+      productRepo.getOne.mockResolvedValue(existingProduct);
+      inventoryRepo.getAll.mockResolvedValue([
+        { _id: mockInventoryId, productId: mockProductId, reservedStock: 0 },
+      ]);
+
+      const result = await service.deleteProduct(
+        mockProductId.toString(),
+        mockSellerUser,
+      );
+
+      expect(result.success).toBe(true);
+      expect(inventoryRepo.deleteMany).toHaveBeenCalledWith({
+        productId: mockProductId,
+      });
+      expect(productRepo.deleteOne).toHaveBeenCalledWith({
+        _id: mockProductId,
+      });
+    });
+
+    it('should throw ConflictException if product has active reserved stock', async () => {
+      productRepo.getOne.mockResolvedValue(existingProduct);
+      inventoryRepo.getAll.mockResolvedValue([
+        { _id: mockInventoryId, productId: mockProductId, reservedStock: 5 },
+      ]);
+
+      await expect(
+        service.deleteProduct(mockProductId.toString(), mockSellerUser),
+      ).rejects.toThrow(ConflictException);
+
+      expect(inventoryRepo.deleteMany).not.toHaveBeenCalled();
+      expect(productRepo.deleteOne).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('Stock Lifecycle Operations (releaseStock, commitStock, restock)', () => {
+    it('should release stock atomically', async () => {
+      const result = await service.releaseStock([
+        { sku: 'SKU-001', quantity: 3 },
+      ]);
+      expect(result.success).toBe(true);
+      expect(inventoryRepo.releaseStockAtomic).toHaveBeenCalledWith(
+        'SKU-001',
+        3,
+      );
+    });
+
+    it('should commit stock atomically', async () => {
+      const result = await service.commitStock([
+        { sku: 'SKU-001', quantity: 2 },
+      ]);
+      expect(result.success).toBe(true);
+      expect(inventoryRepo.commitStockAtomic).toHaveBeenCalledWith(
+        'SKU-001',
+        2,
+      );
+    });
+
+    it('should restock atomically', async () => {
+      inventoryRepo.restockAtomic.mockResolvedValue({
+        matchedCount: 1,
+        modifiedCount: 1,
+      });
+      const result = await service.restock('SKU-001', 50);
+      expect(result.success).toBe(true);
+      expect(inventoryRepo.restockAtomic).toHaveBeenCalledWith('SKU-001', 50);
+    });
+
+    it('should throw NotFoundException on restock if SKU not found', async () => {
+      inventoryRepo.restockAtomic.mockResolvedValue({
+        matchedCount: 0,
+        modifiedCount: 0,
+      });
+      await expect(service.restock('NONEXISTENT-SKU', 10)).rejects.toThrow(
+        NotFoundException,
+      );
     });
   });
 });

@@ -132,8 +132,35 @@ export const getVerifiedPermissions = (): string[] => {
       'products.update',
       'products.delete',
       'inventory.manage',
+      'file.upload',
+      'verification_document.read',
+      'verification_document.upload',
     ];
     sellerDefaults.forEach((p) => permissionsSet.add(p));
+  }
+
+  // Fallback defaults for SUPER_ADMIN
+  if (tokenRole === 'SUPER_ADMIN' || tokenRole === 'SUPERADMIN') {
+    const superAdminDefaults = [
+      'file.upload',
+      'verification_document.read',
+      'verification_document.upload',
+      'verification_document.review',
+      'user.manage',
+      'settings.manage',
+      'audit_log.read',
+      'category.manage',
+      'product.approve',
+      'selling_entity.approve',
+      'selling_entity.suspend',
+      'commission.manage',
+      'escrow.manage',
+      'payout.process',
+      'payout.approve',
+      'refund.approve',
+      'refund.execute',
+    ];
+    superAdminDefaults.forEach((p) => permissionsSet.add(p));
   }
 
   return Array.from(permissionsSet);

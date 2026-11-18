@@ -108,10 +108,9 @@ export async function evaluateSuperAdminStatus(
   const effectivePermissions = Array.from(new Set<string>([...userDirectPerms, ...permDocPerms]));
 
   // 5. Evaluate Super Admin Criteria
-  const isSuperAdminRole =
+  const isLegacySuperAdminRole =
     dbRole === 'super_admin' ||
-    dbRole === 'superadmin' ||
-    dbRole === RolesEnum.SUPER_ADMIN.toLowerCase();
+    dbRole === 'superadmin';
 
   const isPlatformAdminRole =
     dbRole === 'admin' || dbRole === RolesEnum.ADMIN.toLowerCase();
@@ -120,9 +119,9 @@ export async function evaluateSuperAdminStatus(
     effectivePermissions.includes(Permission.PLATFORM_SUPER_ADMIN) ||
     effectivePermissions.includes('platform.super_admin');
 
-  // Super Admin requires active account AND either super_admin role OR (admin role + platform.super_admin grant)
+  // Super Admin requires active account AND either legacy super_admin role OR (admin role + platform.super_admin grant)
   const isSuperAdmin = Boolean(
-    isActive && (isSuperAdminRole || (isPlatformAdminRole && hasPlatformSuperAdminPerm)),
+    isActive && (isLegacySuperAdminRole || (isPlatformAdminRole && hasPlatformSuperAdminPerm)),
   );
 
   let rejectionReason: string | undefined;

@@ -1,15 +1,24 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
+  Optional,
+  UnauthorizedException,
 } from '@nestjs/common';
-import { Types } from 'mongoose';
+import { Connection, Types } from 'mongoose';
+import { InjectConnection } from '@nestjs/mongoose';
+import { runSafeTransaction } from '../../common/utils/transaction.util';
 import { PaymentRepo } from '../../models/payment/payment.repository';
 import { EscrowRepo } from '../../models/escrow/escrow.repository';
 import { PayoutRepo } from '../../models/payout/payout.repository';
 import { MainOrderRepo } from '../../models/order/main-order.repository';
 import { EntityOrderRepo } from '../../models/order/entity-order.repository';
+import { PaymentAttemptRepo } from '../../models/payment/payment-attempt.repository';
+import { PaymentAttemptStatusEnum } from '../../models/payment/payment-attempt.schema';
+import { RolesEnum } from '../../common/enums/roles';
 import { PaymentFactory } from './factory/payment.factory';
 import { ProcessPaymentDto } from './dto/process-payment.dto';
 import { ReleaseEscrowDto } from './dto/release-escrow.dto';
@@ -35,10 +44,14 @@ import {
 import { RequestPayoutDto } from './dto/request-payout.dto';
 
 import { InventoryRepo } from '../../models/inventory/inventory.repository';
+import { StockReservationRepo } from '../../models/inventory/stock-reservation.repository';
 import { SellingEntityRepo } from '../../models/selling-entity/selling-entity.repository';
+import { validateMonetaryAmount } from '../../common/utils/financial-precision.util';
 
 @Injectable()
 export class PaymentService {
+  private readonly logger = new Logger(PaymentService.name);
+
   constructor(
     private readonly paymentRepo: PaymentRepo,
     private readonly escrowRepo: EscrowRepo,
@@ -51,6 +64,9 @@ export class PaymentService {
     private readonly userRepo: UserRepo,
     private readonly paymentFactory: PaymentFactory,
     private readonly eventEmitter: EventEmitter2,
+    @Optional() @InjectConnection() private readonly connection?: Connection,
+    @Optional() private readonly paymentAttemptRepo?: PaymentAttemptRepo,
+    @Optional() private readonly stockReservationRepo?: StockReservationRepo,
   ) {}
 
   public async processPayment(dto: ProcessPaymentDto, customerId: string) {
@@ -95,64 +111,140 @@ export class PaymentService {
     // 4. Record Payment (Gateway Simulation)
     const transactionId = `TXN-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
 
-    const payment = await this.paymentRepo.create({
-      mainOrderId: mainOrder._id,
-      customerId: new Types.ObjectId(customerId),
-      amount: mainOrder.totalAmount,
-      currency: 'USD',
-      paymentMethod: dto.paymentMethod,
-      status: PaymentStatusEnum.CAPTURED,
-      transactionId,
-      idempotencyKey: dto.idempotencyKey,
-    });
+    const paymentResult = await runSafeTransaction(
+      this.connection,
+      async (session) => {
+        const options = session ? { session } : undefined;
+        const passOptions = session ? [{ session }] : [];
 
-    // 5. Update MainOrder Status to PAID
-    await this.mainOrderRepo.updateOne(
-      { _id: mainOrder._id },
-      { status: MainOrderStatusEnum.PAID },
-    );
+        // Assert order is still PENDING_PAYMENT within transaction
+        const freshOrder = await this.mainOrderRepo.getOne(
+          { _id: mainOrder._id, status: MainOrderStatusEnum.PENDING_PAYMENT },
+          undefined,
+          ...passOptions,
+        );
+        if (!freshOrder) {
+          throw new ConflictException(
+            `Main Order #${dto.mainOrderId} status has changed or is no longer PENDING_PAYMENT`,
+          );
+        }
 
-    // 6. Update EntityOrders Status to CONFIRMED, commit stock, and create Escrow Entries
-    const createdEscrows: any[] = [];
-    for (const entityOrder of entityOrders) {
-      await this.entityOrderRepo.updateOne(
-        { _id: entityOrder._id },
-        {
-          status: EntityOrderStatusEnum.CONFIRMED,
-          $push: {
-            statusHistory: {
-              status: EntityOrderStatusEnum.CONFIRMED,
-              updatedAt: new Date(),
-              note: 'Payment captured successfully',
-            },
+        const payment = await this.paymentRepo.create(
+          {
+            mainOrderId: mainOrder._id,
+            customerId: new Types.ObjectId(customerId),
+            amount: mainOrder.totalAmount,
+            currency: 'USD',
+            paymentMethod: dto.paymentMethod,
+            status: PaymentStatusEnum.CAPTURED,
+            transactionId,
+            idempotencyKey: dto.idempotencyKey,
           },
-        },
-      );
+          options,
+        );
 
-      // Commit reserved stock atomically
-      for (const item of entityOrder.items) {
-        await this.inventoryRepo.commitStockAtomic(item.sku, item.quantity);
-      }
+        // 5. Update MainOrder Status to PAID (conditional on allowable pending state)
+        const updatedMainOrder = await this.mainOrderRepo.updateOne(
+          {
+            _id: mainOrder._id,
+            status: MainOrderStatusEnum.PENDING_PAYMENT,
+          },
+          { status: MainOrderStatusEnum.PAID },
+          ...passOptions,
+        );
+        if (!updatedMainOrder) {
+          throw new ConflictException(
+            `Failed to transition Main Order #${dto.mainOrderId} to PAID`,
+          );
+        }
 
-      const escrowData = this.paymentFactory.buildEscrowEntry(
-        mainOrder._id,
-        entityOrder._id,
-        entityOrder.sellingEntityId,
-        entityOrder.subtotal,
-      );
+        // 6. Update EntityOrders Status to CONFIRMED, commit stock, and create Escrow Entries
+        const createdEscrows: any[] = [];
+        for (const entityOrder of entityOrders) {
+          const updatedEntityOrder = await this.entityOrderRepo.updateOne(
+            {
+              _id: entityOrder._id,
+              status: { $in: [EntityOrderStatusEnum.PENDING, EntityOrderStatusEnum.CONFIRMED] },
+            },
+            {
+              status: EntityOrderStatusEnum.CONFIRMED,
+              $push: {
+                statusHistory: {
+                  status: EntityOrderStatusEnum.CONFIRMED,
+                  updatedAt: new Date(),
+                  note: 'Payment captured successfully',
+                },
+              },
+            },
+            ...passOptions,
+          );
+          if (!updatedEntityOrder) {
+            throw new ConflictException(
+              `Failed to transition Entity Order #${entityOrder._id} to CONFIRMED`,
+            );
+          }
 
-      const escrowDoc = await this.escrowRepo.create(escrowData);
-      createdEscrows.push(escrowDoc);
-    }
+          // Commit reserved stock atomically
+          for (const item of entityOrder.items) {
+            if (this.stockReservationRepo) {
+              const comm = await this.stockReservationRepo.commitReservationAtomic(
+                mainOrder._id,
+                item.sku,
+                ...passOptions,
+              );
+              if (!comm) {
+                throw new ConflictException(
+                  `Failed to commit reservation for SKU ${item.sku}: not in RESERVED state`,
+                );
+              }
+              const commStock = await this.inventoryRepo.commitStockAtomic(
+                item.sku,
+                item.quantity,
+                ...passOptions,
+              );
+              if (!commStock) {
+                throw new ConflictException(
+                  `Failed to commit stock for SKU ${item.sku}: insufficient reservedStock`,
+                );
+              }
+            } else {
+              const commStock = await this.inventoryRepo.commitStockAtomic(
+                item.sku,
+                item.quantity,
+                ...passOptions,
+              );
+              if (!commStock) {
+                throw new ConflictException(
+                  `Failed to commit stock for SKU ${item.sku}: insufficient reservedStock`,
+                );
+              }
+            }
+          }
+
+          const escrowData = this.paymentFactory.buildEscrowEntry(
+            mainOrder._id,
+            entityOrder._id,
+            entityOrder.sellingEntityId,
+            entityOrder.subtotal,
+          );
+
+          const escrowDoc = await this.escrowRepo.create(escrowData, options);
+          createdEscrows.push(escrowDoc);
+        }
+
+        return { payment, createdEscrows };
+      },
+      this.logger,
+    );
 
     // 7. Emit Non-Blocking Events
     this.eventEmitter.emit(
       'payment.received',
       new PaymentReceivedEvent(
-        payment._id.toString(),
+        paymentResult.payment._id.toString(),
         mainOrder._id.toString(),
         customerId,
-        payment.amount,
+        paymentResult.payment.amount,
       ),
     );
 
@@ -162,16 +254,16 @@ export class PaymentService {
         customerId,
         AuditActionEnum.STATUS_CHANGE,
         'Payment',
-        payment._id.toString(),
+        paymentResult.payment._id.toString(),
         undefined,
-        { status: payment.status, amount: payment.amount },
+        { status: paymentResult.payment.status, amount: paymentResult.payment.amount },
       ),
     );
 
     return {
       message: 'Payment processed successfully',
-      payment,
-      escrowEntriesCreated: createdEscrows.length,
+      payment: paymentResult.payment,
+      escrowEntriesCreated: paymentResult.createdEscrows.length,
     };
   }
 
@@ -501,6 +593,252 @@ export class PaymentService {
       message: 'Payout request submitted successfully',
       payout,
       availableBalance: Math.round(newAvailableBalance * 100) / 100,
+    };
+  }
+
+  /**
+   * Pre-flight Validation for Payment Initiation
+   * Prevents retrying payments when an order is already paid or has an unresolved
+   * captured transaction under manual review / conflict.
+   * Also verifies monetary amount precision.
+   */
+  public async validatePaymentInitiation(orderId?: string, amount?: number) {
+    if (amount !== undefined) {
+      validateMonetaryAmount(amount, 'EGP');
+    }
+
+    if (!orderId) {
+      return;
+    }
+
+    let mainOrder = await this.mainOrderRepo.getOne({ orderNumber: orderId });
+    if (!mainOrder && Types.ObjectId.isValid(orderId)) {
+      mainOrder = await this.mainOrderRepo.getOne({ _id: new Types.ObjectId(orderId) });
+    }
+
+    if (!mainOrder) {
+      return;
+    }
+
+    if (mainOrder.status === MainOrderStatusEnum.PAID) {
+      throw new BadRequestException('Order has already been paid and captured.');
+    }
+
+    const payment = await this.paymentRepo.getOne({ mainOrderId: mainOrder._id });
+    if (payment) {
+      if (payment.status === PaymentStatusEnum.CAPTURED) {
+        throw new BadRequestException('Payment for this order has already been captured.');
+      }
+      if (
+        payment.status === PaymentStatusEnum.REQUIRES_MANUAL_REVIEW ||
+        payment.status === PaymentStatusEnum.CONFLICT ||
+        payment.providerMetadata?.requiresManualReview === true
+      ) {
+        throw new BadRequestException(
+          'A captured transaction discrepancy is currently pending manual financial review for this order. Automatic payment retries are locked.',
+        );
+      }
+    }
+
+    if (this.paymentAttemptRepo) {
+      const conflictingAttempts = await this.paymentAttemptRepo.getAll({
+        orderId: mainOrder._id,
+        $or: [
+          { status: PaymentAttemptStatusEnum.CONFLICT },
+          { 'providerMetadata.requiresManualReview': true },
+        ],
+      });
+      if (conflictingAttempts && conflictingAttempts.length > 0) {
+        throw new BadRequestException(
+          'A captured transaction discrepancy is currently pending manual financial review for this order. Automatic payment retries are locked.',
+        );
+      }
+    }
+  }
+
+  /**
+   * Authoritative read-only payment & order status query (SEC-03 & Phase 6.1 Hardening)
+   * Enforces:
+   * 1. Authentication
+   * 2. Order ownership authorization
+   * 3. Tenant isolation (vendor sub-order authorization)
+   * 4. PaymentAttempt association & active attempt correlation
+   * 5. Minimal response fields (no sensitive metadata disclosure)
+   * 6. Strictly read-only: zero financial mutations
+   */
+  public async getPaymentStatus(
+    orderIdentifier: string,
+    user?: any,
+    options: { attemptId?: string } = {},
+  ) {
+    if (!user || (!user.id && !user.sub)) {
+      throw new UnauthorizedException('Authentication required to access payment status');
+    }
+
+    if (!orderIdentifier) {
+      throw new BadRequestException('Order identifier is required');
+    }
+
+    if (!options?.attemptId || !options.attemptId.trim()) {
+      throw new BadRequestException('Payment attempt ID query parameter is required');
+    }
+
+    let mainOrder = await this.mainOrderRepo.getOne({
+      orderNumber: orderIdentifier,
+    });
+    if (!mainOrder && Types.ObjectId.isValid(orderIdentifier)) {
+      mainOrder = await this.mainOrderRepo.getOne({
+        _id: new Types.ObjectId(orderIdentifier),
+      });
+    }
+
+    let payment: any = null;
+    if (mainOrder) {
+      payment = await this.paymentRepo.getOne({ mainOrderId: mainOrder._id });
+    } else {
+      payment = await this.paymentRepo.getOne({ transactionId: orderIdentifier });
+      if (payment && payment.mainOrderId) {
+        mainOrder = await this.mainOrderRepo.getOne({ _id: payment.mainOrderId });
+      }
+    }
+
+    if (!mainOrder) {
+      throw new NotFoundException(`Order "${orderIdentifier}" not found`);
+    }
+
+    // Ownership & Tenant Authorization
+    const userId = (user.id || user.sub)?.toString();
+    const isCustomerOwner = mainOrder.customerId?.toString() === userId;
+    const userRole = user.role || (Array.isArray(user.roles) ? user.roles[0] : null);
+    const isAdmin =
+      userRole === RolesEnum.ADMIN ||
+      userRole === 'SUPER_ADMIN' ||
+      (Array.isArray(user.roles) && user.roles.includes('ADMIN'));
+
+    let isAuthorizedVendor = false;
+    let vendorSubOrders: any[] = [];
+    if (!isCustomerOwner && !isAdmin) {
+      const vendorEntityId =
+        user.sellingEntityId?.toString() ||
+        user.entityId?.toString() ||
+        user.tenantId?.toString();
+
+      if (vendorEntityId) {
+        const subOrders = await this.entityOrderRepo.getAll({
+          mainOrderId: mainOrder._id,
+        });
+        vendorSubOrders = subOrders.filter(
+          (so) => so.sellingEntityId?.toString() === vendorEntityId,
+        );
+        isAuthorizedVendor = vendorSubOrders.length > 0;
+      }
+    }
+
+    if (!isCustomerOwner && !isAdmin && !isAuthorizedVendor) {
+      throw new ForbiddenException(
+        'Forbidden: You are not authorized to view payment status for this order',
+      );
+    }
+
+    // Attempt Validation & Correlation
+    const requestedAttemptId = options.attemptId.trim();
+    let requestedAttempt: any = null;
+    if (this.paymentAttemptRepo) {
+      requestedAttempt = await this.paymentAttemptRepo.findByAttemptId(requestedAttemptId);
+    }
+
+    if (!requestedAttempt) {
+      throw new NotFoundException(`Payment attempt "${requestedAttemptId}" not found`);
+    }
+
+    // Ensure attempt belongs to requested Order
+    if (requestedAttempt.orderId.toString() !== mainOrder._id.toString()) {
+      throw new BadRequestException('Payment attempt does not belong to the requested order');
+    }
+
+    // Ensure attempt belongs to requested Payment
+    if (payment && requestedAttempt.paymentId.toString() !== payment._id.toString()) {
+      throw new BadRequestException('Payment attempt does not belong to the requested payment record');
+    }
+
+    // Resolve Authoritative Active Attempt for Payment
+    let activeAttemptId: string | null = null;
+
+    if (payment) {
+      if (payment.activeAttemptId) {
+        // Modern Payment Record: payment.activeAttemptId is strictly authoritative
+        activeAttemptId = payment.activeAttemptId;
+      } else {
+        // Legacy Record Fallback: Explicitly scoped to verified legacy records
+        if (payment.status === PaymentStatusEnum.CAPTURED && payment.providerTransactionId && this.paymentAttemptRepo) {
+          // If the payment is captured, the active attempt is the one that succeeded with this providerTransactionId
+          const matchingAttempt = await this.paymentAttemptRepo.findByProviderTransactionId(
+            'PAYMOB',
+            payment.providerTransactionId,
+          );
+          if (
+            matchingAttempt &&
+            matchingAttempt.paymentId.toString() === payment._id.toString() &&
+            matchingAttempt.orderId.toString() === mainOrder._id.toString()
+          ) {
+            activeAttemptId = matchingAttempt.attemptId;
+          }
+        }
+
+        // If not captured or no providerTransactionId match, fallback to latest attempt ONLY for this specific payment and order
+        if (!activeAttemptId && this.paymentAttemptRepo) {
+          const latestAttempt = await this.paymentAttemptRepo.findLatestAttemptForPayment(payment._id);
+          if (
+            latestAttempt &&
+            latestAttempt.orderId.toString() === mainOrder._id.toString() &&
+            latestAttempt.paymentId.toString() === payment._id.toString()
+          ) {
+            activeAttemptId = latestAttempt.attemptId;
+          }
+        }
+      }
+    }
+
+    const activeAttemptMatched = Boolean(activeAttemptId && activeAttemptId === requestedAttemptId);
+
+    // Stale Attempt Guard:
+    // Stale or uncaptured attempts cannot authorize payment success.
+    // Never infer successful payment from latest attempt ordering alone.
+    // If the queried attempt did not succeed, or is not the active attempt, isPaid is strictly FALSE.
+    const attemptSucceeded = requestedAttempt.status === PaymentAttemptStatusEnum.SUCCESS;
+    const paymentCaptured = payment?.status === PaymentStatusEnum.CAPTURED;
+    const orderPaid = mainOrder?.status === MainOrderStatusEnum.PAID;
+    const isPaid = Boolean(attemptSucceeded && paymentCaptured && orderPaid && activeAttemptMatched);
+
+    // Vendor tenant-isolated projection
+    if (isAuthorizedVendor && !isCustomerOwner && !isAdmin) {
+      return {
+        orderId: mainOrder._id.toString(),
+        orderNumber: mainOrder.orderNumber,
+        orderStatus: mainOrder.status,
+        paymentStatus: payment?.status || PaymentStatusEnum.PENDING,
+        attemptStatus: requestedAttempt.status,
+        isPaid,
+        attemptId: requestedAttemptId,
+        activeAttemptMatched,
+        vendorSubOrders: vendorSubOrders.map((so) => ({
+          entityOrderId: (so._id || so.id || '').toString(),
+          subtotal: so.subtotal,
+          status: so.status,
+        })),
+      };
+    }
+
+    // Customer & Admin minimal sanitized response - zero provider metadata or secrets disclosure
+    return {
+      orderId: mainOrder._id.toString(),
+      orderNumber: mainOrder.orderNumber,
+      orderStatus: mainOrder.status,
+      paymentStatus: payment?.status || PaymentStatusEnum.PENDING,
+      attemptStatus: requestedAttempt.status,
+      isPaid,
+      attemptId: requestedAttemptId,
+      activeAttemptMatched,
     };
   }
 }

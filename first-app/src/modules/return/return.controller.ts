@@ -29,6 +29,7 @@ import { Permission } from '../../common/enums/permission.enum';
 import { RolesEnum } from '../../common/enums/roles';
 import { Auditable } from '../../common/decorators/auditable.decorator';
 import { AuditActionEnum } from '../../common/enums/audit-action.enum';
+import { ParseObjectIdPipe } from '../../common/pipes/parse-object-id.pipe';
 
 @ApiTags('Returns & Refunds')
 @ApiBearerAuth('JWT-auth')
@@ -88,7 +89,7 @@ export class ReturnController {
   @ApiQuery({ name: 'status', required: false, description: 'Filter by ReturnStatusEnum' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Vendor returns list' })
   async getVendorReturns(
-    @Param('sellingEntityId') sellingEntityId: string,
+    @Param('sellingEntityId', ParseObjectIdPipe) sellingEntityId: string,
     @Req() req: any,
     @Query('page') page: string = '1',
     @Query('limit') limit: string = '20',
@@ -126,7 +127,7 @@ export class ReturnController {
   @ApiParam({ name: 'id', description: 'ReturnRequest MongoDB ObjectId' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Return request details' })
   @ApiResponse({ status: HttpStatus.NOT_FOUND, description: 'Return request not found' })
-  async getReturnById(@Req() req: any, @Param('id') returnId: string) {
+  async getReturnById(@Req() req: any, @Param('id', ParseObjectIdPipe) returnId: string) {
     const authenticatedUserId = req.user?.id || req.user?.sub || req.user?._id;
     return this.returnService.getReturnById(returnId, authenticatedUserId, req.user);
   }
@@ -147,7 +148,7 @@ export class ReturnController {
   @ApiResponse({ status: HttpStatus.FORBIDDEN, description: 'Vendor not authorized to inspect another vendor return' })
   async inspectAndApprove(
     @Req() req: any,
-    @Param('id') returnId: string,
+    @Param('id', ParseObjectIdPipe) returnId: string,
     @Body() dto: InspectReturnRequestDto,
   ) {
     const userId = req.user?.id || req.user?.sub || req.user?._id;
@@ -173,7 +174,7 @@ export class ReturnController {
   @ApiParam({ name: 'id', description: 'ReturnRequest MongoDB ObjectId' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Refund executed and ledger settled' })
   @ApiResponse({ status: HttpStatus.BAD_REQUEST, description: 'Return not inspected or already refunded' })
-  async processRefund(@Req() req: any, @Param('id') returnId: string) {
+  async processRefund(@Req() req: any, @Param('id', ParseObjectIdPipe) returnId: string) {
     const userId = req.user?.id || req.user?.sub || req.user?._id;
     return this.returnService.processRefund(userId, returnId, req.user);
   }

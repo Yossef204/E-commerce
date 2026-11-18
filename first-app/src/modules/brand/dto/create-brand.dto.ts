@@ -1,5 +1,6 @@
 import { Transform } from 'class-transformer';
 import {
+  ArrayMinSize,
   IsArray,
   IsMongoId,
   IsNotEmpty,
@@ -25,6 +26,9 @@ export class CreateBrandDto {
     type: [String],
   })
   @IsArray({ message: 'categoryId must be an array of Mongo IDs' })
+  @ArrayMinSize(1, {
+    message: 'At least one category is required',
+  })
   @IsMongoId({ each: true, message: 'Each categoryId must be a valid Mongo ObjectId' })
   categoryId: string[];
 

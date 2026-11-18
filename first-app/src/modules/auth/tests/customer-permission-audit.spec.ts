@@ -228,14 +228,35 @@ describe('Customer Permission Duplication, Scope Overlaps, and Canonical Alignme
   describe('Test 4: Customer cannot access endpoints guarded by order.read_all or payout.process', () => {
     let permissionsGuard: PermissionsGuard;
     let reflector: { getAllAndOverride: jest.Mock };
+    let mockUserId: string;
 
     beforeEach(() => {
       reflector = { getAllAndOverride: jest.fn() };
+      mockUserId = new Types.ObjectId().toString();
+      const mockConnection = {
+        readyState: 1,
+        models: {
+          User: {
+            findById: jest.fn().mockReturnValue({
+              lean: jest.fn().mockResolvedValue({
+                _id: new Types.ObjectId(mockUserId),
+                status: 'ACTIVE',
+                role: RolesEnum.CUSTOMER,
+              }),
+            }),
+          },
+          Permission: {
+            findOne: jest.fn().mockReturnValue({
+              lean: jest.fn().mockResolvedValue(null),
+            }),
+          },
+        },
+      };
       permissionsGuard = new PermissionsGuard(
         reflector as unknown as Reflector,
         undefined,
         undefined,
-        undefined,
+        mockConnection as any,
       );
     });
 
@@ -249,7 +270,7 @@ describe('Customer Permission Duplication, Scope Overlaps, and Canonical Alignme
         switchToHttp: () => ({
           getRequest: () => ({
             user: {
-              id: 'customer_999',
+              id: mockUserId,
               role: RolesEnum.CUSTOMER,
               permissions: userPerms,
             },

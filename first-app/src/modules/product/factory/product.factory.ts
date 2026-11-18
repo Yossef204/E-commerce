@@ -40,7 +40,7 @@ export class ProductFactory {
     product.subImages =
       imgList.length > 1 ? imgList.slice(1) : dto.subImages || [];
 
-    product.variants = dto.variants.map((vDto) => {
+    product.variants = (dto.variants || []).map((vDto) => {
       const variant = new ProductVariant();
       variant._id = new Types.ObjectId();
       variant.sku = vDto.sku.trim();

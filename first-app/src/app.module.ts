@@ -32,6 +32,10 @@ import { ReturnModule } from './modules/return/return.module';
 import { ReviewModule } from './modules/review/review.module';
 import { GraphQLModule } from '@nestjs/graphql';
 import { ApolloDriver, ApolloDriverConfig } from '@nestjs/apollo';
+import {
+  ApolloServerPluginLandingPageLocalDefault,
+  ApolloServerPluginLandingPageProductionDefault,
+} from '@apollo/server/plugin/landingPage/default';
 import { join } from 'path';
 import { StorefrontModule } from './modules/storefront/storefront.module';
 import { DataloaderModule } from './modules/storefront/dataloader/dataloader.module';
@@ -42,6 +46,7 @@ import { PermissionsGuard } from './common/guards/permissions.guard';
 import { DashboardModule } from './modules/dashboard/dashboard.module';
 import { CartModule } from './modules/cart/cart.module';
 import { AdminModule } from './modules/admin/admin.module';
+import { VerificationDocumentModule } from './modules/verification-document/verification-document.module';
 
 @Module({
   imports: [
@@ -74,16 +79,38 @@ import { AdminModule } from './modules/admin/admin.module';
       driver: ApolloDriver,
       imports: [DataloaderModule],
       inject: [DataloaderService],
-      useFactory: (dataloaderService: DataloaderService) => ({
-        autoSchemaFile: join(process.cwd(), 'src/schema.gql'),
-        playground: true,
-        sortSchema: true,
-        context: ({ req, res }: any) => ({
-          req,
-          res,
-          loaders: dataloaderService.createLoaders(),
-        }),
-      }),
+      useFactory: (dataloaderService: DataloaderService) => {
+        const isProd = process.env.NODE_ENV === 'production';
+        return {
+          autoSchemaFile: join(process.cwd(), 'src/schema.gql'),
+          playground: false,
+          plugins: [
+            isProd
+              ? ApolloServerPluginLandingPageProductionDefault()
+              : ApolloServerPluginLandingPageLocalDefault({ embed: true }),
+          ],
+          sortSchema: true,
+          formatError: (formattedError: any) => {
+            if (isProd) {
+              return {
+                message: formattedError.message,
+                extensions: {
+                  code:
+                    formattedError.extensions?.code ||
+                    'INTERNAL_SERVER_ERROR',
+                },
+              };
+            }
+            return formattedError;
+          },
+          context: ({ req, res }: any) => ({
+            req,
+            res,
+            user: req?.user,
+            loaders: dataloaderService.createLoaders(),
+          }),
+        };
+      },
     }),
     AuthModule,
     UserModule,
@@ -106,6 +133,7 @@ import { AdminModule } from './modules/admin/admin.module';
     DashboardModule,
     CartModule,
     AdminModule,
+    VerificationDocumentModule,
   ],
   controllers: [AppController],
   providers: [
