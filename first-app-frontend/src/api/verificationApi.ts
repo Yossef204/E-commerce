@@ -107,10 +107,11 @@ export const verificationApi = {
    * Fetches short-lived presigned GET view URL for a document.
    */
   async getDocumentViewUrl(documentId: string): Promise<DocumentViewResponse> {
-    const response = await apiClient.get<DocumentViewResponse>(
+    const response = await apiClient.get<any>(
       `/verification-documents/${documentId}/view`,
     );
-    return response.data;
+    const data = response.data?.data || response.data;
+    return data;
   },
 
   /**
@@ -123,11 +124,28 @@ export const verificationApi = {
     ownerType?: string;
     status?: string;
   }): Promise<PendingQueueResponse> {
-    const response = await apiClient.get<PendingQueueResponse>(
+    const response = await apiClient.get<any>(
       '/verification-documents/pending-queue',
       { params },
     );
-    return response.data;
+    return response.data?.data || response.data;
+  },
+
+  /**
+   * Retrieves all verification documents for compliance review (Admin & Super Admin).
+   */
+  async getAllAdminQueue(params?: {
+    page?: number;
+    limit?: number;
+    documentType?: string;
+    ownerType?: string;
+    status?: string;
+  }): Promise<PendingQueueResponse> {
+    const response = await apiClient.get<any>(
+      '/verification-documents/admin/all',
+      { params },
+    );
+    return response.data?.data || response.data;
   },
 
   /**
@@ -135,13 +153,20 @@ export const verificationApi = {
    */
   async reviewDocument(
     documentId: string,
-    payload: ReviewDocumentPayload,
+    payload: ReviewDocumentPayload & { status?: string },
   ): Promise<ReviewDocumentResponse> {
-    const response = await apiClient.patch<ReviewDocumentResponse>(
+    const status =
+      payload.status ||
+      (payload.action === 'APPROVE' ? 'APPROVED' : payload.action === 'REJECT' ? 'REJECTED' : undefined);
+    const body = {
+      ...payload,
+      status,
+    };
+    const response = await apiClient.patch<any>(
       `/verification-documents/${documentId}/review`,
-      payload,
+      body,
     );
-    return response.data;
+    return response.data?.data || response.data;
   },
 };
 

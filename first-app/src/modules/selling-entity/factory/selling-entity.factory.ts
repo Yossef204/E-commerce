@@ -13,13 +13,15 @@ export class SellingEntityFactory {
     createCompanyDto: CreateCompanyDto,
   ): SellingEntity {
     const entity = new SellingEntity();
-    entity.legalName = createCompanyDto.legalName.trim();
+    const effectiveLegalName = (createCompanyDto.legalName || (createCompanyDto as any).companyLegalName || '').trim();
+    entity.legalName = effectiveLegalName;
+    entity.tradeName = (createCompanyDto.tradeName || createCompanyDto.brandName || effectiveLegalName).trim();
     entity.type = EntityTypeEnum.COMPANY;
     entity.status = EntityStatusEnum.PENDING_APPROVAL;
     entity.primaryOwnerId = ownerId;
     entity.businessDetails = {
-      taxNumber: createCompanyDto.taxNumber,
-      commercialRegister: createCompanyDto.commercialRegister,
+      taxNumber: createCompanyDto.taxNumber || (createCompanyDto as any).taxCardNumber,
+      commercialRegister: createCompanyDto.commercialRegister || (createCompanyDto as any).commercialRegisterNumber,
       phone: createCompanyDto.phone,
       address: createCompanyDto.address,
     };
@@ -31,12 +33,14 @@ export class SellingEntityFactory {
     createIndependentSellerDto: CreateIndependentSellerDto,
   ): SellingEntity {
     const entity = new SellingEntity();
-    entity.legalName = createIndependentSellerDto.legalName.trim();
+    const effectiveLegalName = (createIndependentSellerDto.legalName || createIndependentSellerDto.tradeName || '').trim();
+    entity.legalName = effectiveLegalName;
+    entity.tradeName = (createIndependentSellerDto.tradeName || effectiveLegalName).trim();
     entity.type = EntityTypeEnum.INDEPENDENT_SELLER;
-    entity.status = EntityStatusEnum.APPROVED;
+    entity.status = EntityStatusEnum.PENDING_APPROVAL;
     entity.primaryOwnerId = ownerId;
     entity.businessDetails = {
-      taxNumber: createIndependentSellerDto.taxNumber,
+      taxNumber: createIndependentSellerDto.taxNumber || createIndependentSellerDto.nationalId,
       commercialRegister: undefined,
       phone: createIndependentSellerDto.phone,
       address: createIndependentSellerDto.address,

@@ -6,6 +6,12 @@ import { IPayment } from '../../common/interfaces/payment.interface';
 
 export type TPayment = IPayment & Document;
 
+export enum ProviderRefundStatusEnum {
+  IDLE = 'IDLE',
+  DISPATCHING = 'DISPATCHING',
+  QUARANTINED = 'QUARANTINED',
+}
+
 @Schema({ timestamps: true })
 export class Payment {
   @Prop({ type: Types.ObjectId, ref: 'MainOrder', required: true })
@@ -43,7 +49,7 @@ export class Payment {
   @Prop({ type: String, required: false })
   activeAttemptId?: string;
 
-  @Prop({ required: true, type: String, unique: true })
+  @Prop({ required: true, type: String })
   idempotencyKey: string;
 
   @Prop({ type: Array, default: [] })
@@ -51,10 +57,39 @@ export class Payment {
 
   @Prop({ type: Object, default: {} })
   providerMetadata?: Record<string, any>;
+
+  @Prop({
+    type: String,
+    enum: Object.values(ProviderRefundStatusEnum),
+    default: ProviderRefundStatusEnum.IDLE,
+    index: true,
+  })
+  providerRefundStatus?: ProviderRefundStatusEnum;
+
+  @Prop({ type: String, default: null })
+  providerRefundLockToken?: string;
+
+  @Prop({ type: Date, default: null })
+  providerRefundLockExpiresAt?: Date;
+
+  @Prop({ type: Types.ObjectId, ref: 'ReturnRequest', default: null })
+  activeRefundReturnId?: Types.ObjectId;
+
+  @Prop({ type: String, default: null })
+  lastRefundError?: string;
 }
 
 export const PaymentSchema = SchemaFactory.createForClass(Payment);
 
-PaymentSchema.index({ idempotencyKey: 1 }, { unique: true });
+PaymentSchema.index(
+  { customerId: 1, idempotencyKey: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      idempotencyKey: { $type: 'string', $gt: '' },
+    },
+    name: 'idx_payments_customer_idempotency_partial',
+  },
+);
 PaymentSchema.index({ mainOrderId: 1, status: 1 });
 PaymentSchema.index({ customerId: 1, createdAt: -1 });

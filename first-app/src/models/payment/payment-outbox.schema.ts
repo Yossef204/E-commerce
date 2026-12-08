@@ -43,9 +43,23 @@ export class PaymentOutbox {
 
   @Prop({ type: Date, default: null })
   publishedAt?: Date;
+
+  @Prop({ type: String, default: null })
+  claimOwner?: string;
+
+  @Prop({ type: Date, default: null })
+  leaseExpiresAt?: Date;
+
+  @Prop({ type: Number, default: 0 })
+  fencingToken?: number;
+
+  @Prop({ type: Date, default: null })
+  nextRetryAt?: Date;
 }
 
 export const PaymentOutboxSchema = SchemaFactory.createForClass(PaymentOutbox);
 
 PaymentOutboxSchema.index({ status: 1, createdAt: 1 });
+PaymentOutboxSchema.index({ status: 1, nextRetryAt: 1, createdAt: 1 });
+PaymentOutboxSchema.index({ status: 1, leaseExpiresAt: 1 });
 PaymentOutboxSchema.index({ aggregateId: 1, eventType: 1 });

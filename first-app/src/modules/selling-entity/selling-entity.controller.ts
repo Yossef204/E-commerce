@@ -12,6 +12,8 @@ import {
   HttpCode,
   HttpStatus,
   ForbiddenException,
+  UnauthorizedException,
+  Logger,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiParam, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { SellingEntityService } from './selling-entity.service';
@@ -25,12 +27,15 @@ import { RolesEnum } from '../../common/enums/roles';
 import { Auditable } from '../../common/decorators/auditable.decorator';
 import { AuditActionEnum } from '../../common/enums/audit-action.enum';
 import { ParseObjectIdPipe } from '../../common/pipes/parse-object-id.pipe';
+import { Types } from 'mongoose';
 
 @ApiTags('Selling Entities')
 @ApiBearerAuth('JWT-auth')
 @UsePipes(new ValidationPipe({ whitelist: true, transform: true }))
-@Controller('selling-entities')
+@Controller(['selling-entities', 'api/selling-entities'])
 export class SellingEntityController {
+  private readonly logger = new Logger(SellingEntityController.name);
+
   constructor(private readonly sellingEntityService: SellingEntityService) {}
 
   @Auditable({ targetEntity: 'SellingEntity', action: AuditActionEnum.CREATE })
@@ -43,8 +48,23 @@ export class SellingEntityController {
     @Req() req: any,
     @Body() createCompanyDto: CreateCompanyDto,
   ) {
-    const ownerId = req.user.sub || req.user.id;
-    return this.sellingEntityService.registerCompany(ownerId, createCompanyDto);
+    const ownerId = req.user?.sub || req.user?.id || req.user?._id;
+    this.logger.debug(
+      `[REGISTER_COMPANY_CONTROLLER] Incoming POST /selling-entities/company from ownerId="${ownerId}": legalName="${createCompanyDto.legalName}", taxNumber="${createCompanyDto.taxNumber}", CR="${createCompanyDto.commercialRegister}", phone="${createCompanyDto.phone}"`,
+    );
+    try {
+      const result = await this.sellingEntityService.registerCompany(ownerId, createCompanyDto);
+      this.logger.debug(
+        `[REGISTER_COMPANY_CONTROLLER] Successfully registered company for ownerId="${ownerId}", entityId="${result?.data?._id}"`,
+      );
+      return result;
+    } catch (err: any) {
+      this.logger.error(
+        `[REGISTER_COMPANY_CONTROLLER] Error registering company for ownerId="${ownerId}": ${err.message} (code: ${err.code || 'N/A'})`,
+        err.stack,
+      );
+      throw err;
+    }
   }
 
   @Auditable({ targetEntity: 'SellingEntity', action: AuditActionEnum.CREATE })
@@ -57,16 +77,30 @@ export class SellingEntityController {
     @Req() req: any,
     @Body() createIndependentSellerDto: CreateIndependentSellerDto,
   ) {
-    const ownerId = req.user.sub || req.user.id;
-    return this.sellingEntityService.registerIndependentSeller(
-      ownerId,
-      createIndependentSellerDto,
+    const ownerId = req.user?.sub || req.user?.id || req.user?._id;
+    this.logger.debug(
+      `[REGISTER_INDEPENDENT_SELLER_CONTROLLER] Incoming POST /selling-entities/independent-seller from ownerId="${ownerId}": legalName="${createIndependentSellerDto.legalName}", phone="${createIndependentSellerDto.phone}", taxNumber="${createIndependentSellerDto.taxNumber}"`,
     );
+    try {
+      const result = await this.sellingEntityService.registerIndependentSeller(
+        ownerId,
+        createIndependentSellerDto,
+      );
+      this.logger.debug(
+        `[REGISTER_INDEPENDENT_SELLER_CONTROLLER] Successfully registered independent seller for ownerId="${ownerId}", entityId="${result?.data?._id}"`,
+      );
+      return result;
+    } catch (err: any) {
+      this.logger.error(
+        `[REGISTER_INDEPENDENT_SELLER_CONTROLLER] Error registering independent seller for ownerId="${ownerId}": ${err.message} (code: ${err.code || 'N/A'})`,
+        err.stack,
+      );
+      throw err;
+    }
   }
 
-  @Auditable({ targetEntity: 'SellingEntity', action: AuditActionEnum.STATUS_CHANGE })
   @UseGuards(AuthenticationGuard)
-  @permissions(Permission.SELLING_ENTITY_APPROVE)
+  @permissions(Permission.PLATFORM_SUPER_ADMIN)
   @Patch(':id/status')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Update merchant approval status (Admin only)' })
@@ -75,8 +109,17 @@ export class SellingEntityController {
   async updateStatus(
     @Param('id', ParseObjectIdPipe) id: string,
     @Body() updateStatusDto: UpdateEntityStatusDto,
+    @Req() req: any,
   ) {
-    return this.sellingEntityService.updateStatus(id, updateStatusDto);
+    const actorId = req.user?.sub || req.user?.id || req.user?._id;
+    const clientIp =
+      req.ip || req.connection?.remoteAddress || req.headers?.['x-forwarded-for'];
+    return this.sellingEntityService.updateStatus(
+      id,
+      updateStatusDto,
+      actorId,
+      clientIp,
+    );
   }
 
   @UseGuards(AuthenticationGuard)
@@ -105,13 +148,19 @@ export class SellingEntityController {
   @ApiParam({ name: 'id', description: 'Selling Entity ID' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Dashboard metrics returned' })
   async getDashboardMetrics(@Param('id', ParseObjectIdPipe) id: string, @Req() req?: any) {
-    if (req?.user) {
-      const role = (req.user.role || '').toLowerCase();
-      const isSuperAdmin =
-        role === 'admin' ||
-        role === 'super_admin' ||
-        role === RolesEnum.SUPER_ADMIN.toLowerCase();
-      if (!isSuperAdmin && req.user.sellingEntityId && req.user.sellingEntityId.toString() !== id) {
+    const user = req?.user;
+    if (!user) {
+      throw new UnauthorizedException('Authentication required');
+    }
+    const isSuperAdmin = Boolean(
+      user.isSuperAdmin === true ||
+      (Array.isArray(user.permissions) &&
+        (user.permissions.includes(Permission.PLATFORM_SUPER_ADMIN) ||
+         user.permissions.includes('platform.super_admin')))
+    );
+    if (!isSuperAdmin) {
+      const userEntityId = user.sellingEntityId ? user.sellingEntityId.toString() : '';
+      if (!userEntityId || !Types.ObjectId.isValid(userEntityId) || userEntityId !== id) {
         throw new ForbiddenException('غير مصرح لك باستعراض مقاييس متجر آخر');
       }
     }

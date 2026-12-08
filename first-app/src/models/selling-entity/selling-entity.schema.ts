@@ -65,7 +65,10 @@ export class SellingEntity {
   businessDetails: BusinessDetails;
 
   @Prop({ type: String, default: null })
-  rejectionReason?: string;
+  rejectionReason?: string | null;
+
+  @Prop({ type: String, default: null })
+  suspensionReason?: string | null;
 
   @Prop({ type: Boolean, default: false })
   isVerified?: boolean;
@@ -78,6 +81,9 @@ export class SellingEntity {
 
   @Prop({ type: Number, default: 0, min: 0 })
   commissionFixedFee: number;
+
+  @Prop({ type: mongoose.Schema.Types.ObjectId, required: false })
+  concurrencyFence?: Types.ObjectId;
 }
 
 export const SellingEntitySchema = SchemaFactory.createForClass(SellingEntity);

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useRef } from 'react';
 import { useOutletContext, Link } from 'react-router-dom';
 import {
   TrendingUp,
@@ -25,31 +25,49 @@ import type {
 export const VendorDashboardPage: React.FC = () => {
   const { entity } = useOutletContext<{ entity: SellingEntity | null }>();
   const [period, setPeriod] = useState<'day' | 'month' | 'year'>('month');
+  const activePeriodRef = useRef(period);
   const [overview, setOverview] = useState<CompanyDashboardOverviewData | null>(null);
   const [dashboardData, setDashboardData] = useState<VendorDashboardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [periodError, setPeriodError] = useState<string | null>(null);
 
   useEffect(() => {
+    activePeriodRef.current = period;
+    const currentPeriod = period;
+
     const fetchData = async () => {
       if (!entity?._id) return;
       try {
         setLoading(true);
+        setPeriodError(null);
         const [overviewRes, metricsRes] = await Promise.allSettled([
-          vendorApi.getCompanyDashboardOverview(entity._id, period),
+          vendorApi.getCompanyDashboardOverview(entity._id, currentPeriod),
           vendorApi.getDashboardMetrics(entity._id),
         ]);
 
+        if (activePeriodRef.current !== currentPeriod) return;
+
         if (overviewRes.status === 'fulfilled' && overviewRes.value) {
           setOverview(overviewRes.value);
+        } else if (overviewRes.status === 'rejected') {
+          setOverview(null);
+          setPeriodError('تعذر جلب إحصائيات الفترة المحددة، يُرجى إعادة المحاولة.');
         }
+
         if (metricsRes.status === 'fulfilled' && metricsRes.value) {
           setDashboardData(metricsRes.value);
+        } else if (metricsRes.status === 'rejected') {
+          setError('تعذر جلب المؤشرات العامة للتاجر.');
         }
       } catch (err: any) {
-        setError(err.response?.data?.message || 'فشل في تحميل مؤشرات لوحة التحكم');
+        if (activePeriodRef.current === currentPeriod) {
+          setError(err.response?.data?.message || 'فشل في تحميل مؤشرات لوحة التحكم');
+        }
       } finally {
-        setLoading(false);
+        if (activePeriodRef.current === currentPeriod) {
+          setLoading(false);
+        }
       }
     };
 
@@ -66,8 +84,8 @@ export const VendorDashboardPage: React.FC = () => {
   }
 
   const sales = overview?.salesSummary || {
-    totalSales: dashboardData?.metrics?.totalSales || 0,
-    ordersCount: dashboardData?.recentOrders?.length || 0,
+    totalSales: 0,
+    ordersCount: 0,
     avgOrderValue: 0,
     currency: 'ج.م',
   };
@@ -166,10 +184,10 @@ export const VendorDashboardPage: React.FC = () => {
         </div>
       </div>
 
-      {error && (
+      {(error || periodError) && (
         <div className="bg-amber-50 border border-amber-200 text-amber-800 text-xs p-4 rounded-xl font-medium flex items-center gap-2">
           <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-          <span>{error}</span>
+          <span>{periodError || error}</span>
         </div>
       )}
 

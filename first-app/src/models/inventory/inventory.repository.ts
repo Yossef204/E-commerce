@@ -1,5 +1,6 @@
 
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, Optional } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { AbstractRepo } from '../abstract.repository';
@@ -9,8 +10,32 @@ export type InventoryUpdateOptions = Parameters<Model<TInventory>['updateOne']>[
 
 @Injectable()
 export class InventoryRepo extends AbstractRepo<TInventory> {
-  constructor(@InjectModel(Inventory.name) inventoryModel: Model<TInventory>) {
+  private _lifecycleGuardEnabled: boolean | null = null;
+
+  constructor(
+    @InjectModel(Inventory.name) inventoryModel: Model<TInventory>,
+    @Optional() private readonly configService?: ConfigService,
+  ) {
     super(inventoryModel);
+  }
+
+  public isLifecycleGuardEnforced(): boolean {
+    if (this._lifecycleGuardEnabled !== null) {
+      return this._lifecycleGuardEnabled;
+    }
+    const envVal = process.env.INVENTORY_LIFECYCLE_GUARD_ENABLED;
+    if (envVal === 'true' || envVal === '1') {
+      return true;
+    }
+    if (this.configService) {
+      const cfgVal = this.configService.get<string | boolean>('INVENTORY_LIFECYCLE_GUARD_ENABLED');
+      return cfgVal === true || cfgVal === 'true' || cfgVal === '1';
+    }
+    return false;
+  }
+
+  public setLifecycleGuardEnabled(enabled: boolean | null): void {
+    this._lifecycleGuardEnabled = enabled;
   }
 
   public get model(): Model<TInventory> {
@@ -20,6 +45,7 @@ export class InventoryRepo extends AbstractRepo<TInventory> {
   /**
    * Atomically add stock.
    * Increments the inventory version to support optimistic concurrency.
+   * In enforced mode, requires an active variantId (variantId != null).
    */
   public async addStockAtomic(
     inventoryId: Types.ObjectId,
@@ -29,12 +55,16 @@ export class InventoryRepo extends AbstractRepo<TInventory> {
     if (!Number.isSafeInteger(quantity) || quantity <= 0 || quantity > Number.MAX_SAFE_INTEGER) {
       throw new BadRequestException('Quantity must be a positive safe integer');
     }
+    const filter: Record<string, any> = {
+      _id: inventoryId,
+      availableStock: { $lte: Number.MAX_SAFE_INTEGER - quantity },
+    };
+    if (this.isLifecycleGuardEnforced()) {
+      filter.variantId = { $ne: null };
+    }
     const result = await this._model
       .updateOne(
-        {
-          _id: inventoryId,
-          availableStock: { $lte: Number.MAX_SAFE_INTEGER - quantity },
-        },
+        filter,
         {
           $inc: {
             availableStock: quantity,
@@ -51,6 +81,7 @@ export class InventoryRepo extends AbstractRepo<TInventory> {
   /**
    * Set available stock only if the expected version still matches.
    * Returns modifiedCount = 0 when the record changed concurrently.
+   * In enforced mode, requires an active variantId (variantId != null).
    */
   public async setStockAtomic(
     inventoryId: Types.ObjectId,
@@ -61,12 +92,16 @@ export class InventoryRepo extends AbstractRepo<TInventory> {
     if (!Number.isSafeInteger(quantity) || quantity < 0 || quantity > Number.MAX_SAFE_INTEGER) {
       throw new BadRequestException('Quantity must be a non-negative safe integer');
     }
+    const filter: Record<string, any> = {
+      _id: inventoryId,
+      __v: expectedVersion,
+    };
+    if (this.isLifecycleGuardEnforced()) {
+      filter.variantId = { $ne: null };
+    }
     const result = await this._model
       .updateOne(
-        {
-          _id: inventoryId,
-          __v: expectedVersion,
-        },
+        filter,
         {
           $set: {
             availableStock: quantity,
@@ -84,6 +119,7 @@ export class InventoryRepo extends AbstractRepo<TInventory> {
 
   /**
    * Atomically restock inventory.
+   * In enforced mode, requires an active variantId (variantId != null).
    */
   public async restockAtomic(
     sku: string,
@@ -93,12 +129,16 @@ export class InventoryRepo extends AbstractRepo<TInventory> {
     if (!Number.isSafeInteger(quantity) || quantity <= 0 || quantity > Number.MAX_SAFE_INTEGER) {
       throw new BadRequestException('Restock quantity must be a positive safe integer');
     }
+    const filter: Record<string, any> = {
+      sku,
+      availableStock: { $lte: Number.MAX_SAFE_INTEGER - quantity },
+    };
+    if (this.isLifecycleGuardEnforced()) {
+      filter.variantId = { $ne: null };
+    }
     const result = await this._model
       .updateOne(
-        {
-          sku,
-          availableStock: { $lte: Number.MAX_SAFE_INTEGER - quantity },
-        },
+        filter,
         {
           $inc: {
             availableStock: quantity,

@@ -1,26 +1,31 @@
-import { Test, TestingModule } from '@nestjs/testing';
-import { INestApplication, ValidationPipe } from '@nestjs/common';
+import { INestApplication } from '@nestjs/common';
 import * as supertest from 'supertest';
 const request = (supertest as any).default || supertest;
-import { AppModule } from '../src/app.module';
 import { Connection, Types } from 'mongoose';
-import { getConnectionToken } from '@nestjs/mongoose';
 import * as jwt from 'jsonwebtoken';
 import { RolesEnum } from '../src/common/enums/roles';
 import { ConfigService } from '@nestjs/config';
+import {
+  startIsolatedReplSet,
+  stopIsolatedReplSet,
+  createIsolatedTestApp,
+  seedDefaultE2EFixtures,
+} from './isolated-test-harness';
+import { MongoMemoryReplSet } from 'mongodb-memory-server';
 
 jest.setTimeout(45000);
 
 describe('Brands Module Phase 2 — Real Integration & E2E Tests (Supertest + MongoDB)', () => {
   let app: INestApplication;
   let connection: Connection;
+  let replset: MongoMemoryReplSet;
   let jwtSecret: string;
 
   // Disposable tracking manifest for exact cleanup
   const createdBrandIds: Types.ObjectId[] = [];
   const createdProductIds: Types.ObjectId[] = [];
 
-  // Real entity references from MongoDB Atlas
+  // Authoritative entity references seeded into isolated in-memory ReplSet
   const VALID_CATEGORY_ID = '6ab2c7bef84808feea26dd6d'; // Electronics
   const SELLER_A_ENTITY_ID = '6abac731cfd5b2ef7df27056'; // Adidas (ACTIVE)
   const SELLER_A_USER_ID = '6abac730cfd5b2ef7df27055';
@@ -58,21 +63,24 @@ describe('Brands Module Phase 2 — Real Integration & E2E Tests (Supertest + Mo
   };
 
   beforeAll(async () => {
-    const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [AppModule],
-    }).compile();
+    const isolated = await startIsolatedReplSet();
+    replset = isolated.replset;
 
-    app = moduleFixture.createNestApplication();
-    app.useGlobalPipes(
-      new ValidationPipe({
-        whitelist: true,
-        forbidNonWhitelisted: true,
-        transform: true,
-      }),
-    );
-    await app.init();
+    const testApp = await createIsolatedTestApp(isolated.uri);
+    app = testApp.app;
+    connection = testApp.connection;
 
-    connection = app.get<Connection>(getConnectionToken());
+    // Seed authoritative fixtures in-memory using the exact IDs
+    await seedDefaultE2EFixtures(connection, {
+      VALID_CATEGORY_ID,
+      SELLER_A_ENTITY_ID,
+      SELLER_A_USER_ID,
+      SELLER_B_ENTITY_ID,
+      SELLER_B_USER_ID,
+      SUPER_ADMIN_USER_ID,
+      CUSTOMER_USER_ID,
+    });
+
     const configService = app.get<ConfigService>(ConfigService);
     jwtSecret =
       configService.get<string>('JWT_SECRET') ||
@@ -130,6 +138,9 @@ describe('Brands Module Phase 2 — Real Integration & E2E Tests (Supertest + Mo
     } finally {
       if (app) {
         await app.close();
+      }
+      if (replset) {
+        await stopIsolatedReplSet(replset);
       }
     }
   }, 30000);

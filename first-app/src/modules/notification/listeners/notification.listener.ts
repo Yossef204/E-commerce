@@ -96,39 +96,60 @@ export class NotificationListener {
   }
 
   @OnEvent('escrow.released', { async: true })
-  public async handleEscrowReleased(event: EscrowReleasedEvent) {
+  public async handleEscrowReleased(event: EscrowReleasedEvent & { eventId?: string }) {
+    this.logger.log(
+      `Received 'escrow.released' event for Entity Order #${event.entityOrderId}`,
+    );
+
+    const title = 'تحرير رصيد الضمان (Escrow Released)';
+    const message = `تم تحرير رصيد المبيعات بمبلغ $${event.amount} وإضافته لرصيدك المتاح للصرف.`;
+
+    if (!event.vendorOwnerId) {
+      return;
+    }
+
+    // 1. Durable atomic deduplication & persistence in MongoDB via unique eventId index
     try {
-      this.logger.log(
-        `Received 'escrow.released' event for Entity Order #${event.entityOrderId}`,
+      await this.notificationService.sendNotification(
+        event.vendorOwnerId,
+        title,
+        message,
+        NotificationTypeEnum.ESCROW_RELEASED,
+        NotificationChannelEnum.IN_APP,
+        { entityOrderId: event.entityOrderId, amount: event.amount },
+        event.eventId,
       );
-
-      const title = 'تحرير رصيد الضمان (Escrow Released)';
-      const message = `تم تحرير رصيد المبيعات بمبلغ $${event.amount} وإضافته لرصيدك المتاح للصرف.`;
-
-      // 1. Persist in Database
-      if (event.vendorOwnerId) {
-        await this.notificationService.sendNotification(
-          event.vendorOwnerId,
-          title,
-          message,
-          NotificationTypeEnum.ESCROW_RELEASED,
-          NotificationChannelEnum.IN_APP,
-          { entityOrderId: event.entityOrderId, amount: event.amount },
+    } catch (err: any) {
+      const isDuplicate =
+        err?.code === 11000 ||
+        err?.cause?.code === 11000 ||
+        String(err?.message || '').includes('E11000');
+      if (isDuplicate) {
+        this.logger.debug(
+          `Duplicate 'escrow.released' eventId=${event.eventId} skipped (durable dedupe)`,
         );
-
-        // 2. Real-time Socket.IO Broadcast using INotification interface
-        await this.notificationProvider.send({
-          recipientId: event.vendorOwnerId,
-          title,
-          message,
-          type: NotificationTypeEnum.ESCROW_RELEASED,
-          data: { entityOrderId: event.entityOrderId, amount: event.amount },
-        });
+        return;
       }
-    } catch (err) {
       this.logger.error(
-        'Error handling escrow.released notification listener',
+        'Error persisting escrow.released notification listener',
         err,
+      );
+      throw err;
+    }
+
+    // 2. Real-time Socket.IO Broadcast (best-effort after durable persistence)
+    try {
+      await this.notificationProvider.send({
+        recipientId: event.vendorOwnerId,
+        title,
+        message,
+        type: NotificationTypeEnum.ESCROW_RELEASED,
+        data: { entityOrderId: event.entityOrderId, amount: event.amount },
+      });
+    } catch (err) {
+      this.logger.warn(
+        `Best-effort Socket.IO broadcast failed for escrow.released eventId=${event.eventId}`,
+        err as any,
       );
     }
   }

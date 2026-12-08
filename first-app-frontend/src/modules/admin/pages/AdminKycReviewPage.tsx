@@ -70,14 +70,17 @@ export const AdminKycReviewPage: React.FC = () => {
     mutationFn: ({
       id,
       action,
+      status,
       reason,
     }: {
       id: string;
       action: ReviewAction;
+      status?: string;
       reason?: string;
     }) =>
       verificationApi.reviewDocument(id, {
         action,
+        status: status || (action === 'APPROVE' ? 'APPROVED' : 'REJECTED'),
         rejectionReason: reason,
       }),
     onSuccess: (_, variables) => {
@@ -109,8 +112,9 @@ export const AdminKycReviewPage: React.FC = () => {
     try {
       setPreviewDoc(doc);
       setLoadingPreview(true);
-      const res = await verificationApi.getDocumentViewUrl(doc._id);
-      setPreviewUrl(res.viewUrl);
+      const res: any = await verificationApi.getDocumentViewUrl(doc._id);
+      const url = res?.viewUrl || res?.data?.viewUrl;
+      setPreviewUrl(url);
     } catch (err: any) {
       setActionAlert({
         type: 'error',
@@ -125,6 +129,7 @@ export const AdminKycReviewPage: React.FC = () => {
     reviewMutation.mutate({
       id: doc._id,
       action: 'APPROVE',
+      status: 'APPROVED',
     });
   };
 
@@ -143,6 +148,7 @@ export const AdminKycReviewPage: React.FC = () => {
       reviewMutation.mutate({
         id: rejectingDoc._id,
         action: 'REJECT',
+        status: 'REJECTED',
         reason: rejectionReason.trim(),
       });
     }
@@ -169,9 +175,10 @@ export const AdminKycReviewPage: React.FC = () => {
     return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
   };
 
-  const items = data?.items || [];
-  const total = data?.total || 0;
-  const totalPages = data?.totalPages || 1;
+  const rawItems = (data as any)?.items || (data as any)?.data?.items || (Array.isArray(data) ? data : []);
+  const total = (data as any)?.total || (data as any)?.data?.total || rawItems.length;
+  const totalPages = (data as any)?.totalPages || (data as any)?.data?.totalPages || 1;
+  const items: PendingQueueItem[] = rawItems;
 
   // Filter local search
   const filteredItems = items.filter((item) => {
@@ -372,9 +379,24 @@ export const AdminKycReviewPage: React.FC = () => {
                               doc.ownerDetails?.userName ||
                               'غير متوفر'}
                           </span>
-                          <span className="text-[11px] text-slate-500 font-mono">
+                          <span className="text-[11px] text-slate-500 font-mono block">
                             {doc.ownerDetails?.email || doc.ownerId}
                           </span>
+                          {(doc.ownerDetails?.phone || doc.ownerDetails?.phoneNumber) && (
+                            <span className="text-[10px] text-slate-400 font-mono block">
+                              {doc.ownerDetails?.phone || doc.ownerDetails?.phoneNumber}
+                            </span>
+                          )}
+                          {(doc.ownerDetails?.commercialRegister || (doc as any).entityDetails?.commercialRegister) && (
+                            <span className="text-[10px] text-indigo-600 font-mono block">
+                              س.ت: {doc.ownerDetails?.commercialRegister || (doc as any).entityDetails?.commercialRegister}
+                            </span>
+                          )}
+                          {(doc.ownerDetails?.taxNumber || (doc as any).entityDetails?.taxNumber) && (
+                            <span className="text-[10px] text-slate-500 font-mono block">
+                              ضريبي: {doc.ownerDetails?.taxNumber || (doc as any).entityDetails?.taxNumber}
+                            </span>
+                          )}
                         </div>
                       </td>
 
@@ -512,13 +534,23 @@ export const AdminKycReviewPage: React.FC = () => {
                   <h3 className="font-extrabold text-slate-900 text-base">
                     تدقيق: {getDocTypeLabel(previewDoc.documentType)}
                   </h3>
-                  <span className="text-xs text-slate-400">
-                    المالك:{' '}
-                    {previewDoc.ownerDetails?.tradeName ||
-                      previewDoc.ownerDetails?.companyLegalName ||
-                      previewDoc.ownerDetails?.sellerFullName ||
-                      previewDoc.ownerId}
-                  </span>
+                  <div className="text-xs text-slate-500 flex flex-wrap gap-2 mt-0.5">
+                    <span>
+                      المالك:{' '}
+                      <strong className="text-slate-800">
+                        {previewDoc.ownerDetails?.tradeName ||
+                          previewDoc.ownerDetails?.companyLegalName ||
+                          previewDoc.ownerDetails?.userName ||
+                          previewDoc.ownerId}
+                      </strong>
+                    </span>
+                    {previewDoc.ownerDetails?.email && (
+                      <span className="text-slate-400">({previewDoc.ownerDetails.email})</span>
+                    )}
+                    {previewDoc.ownerDetails?.phoneNumber && (
+                      <span className="text-slate-400">• هاتف: {previewDoc.ownerDetails.phoneNumber}</span>
+                    )}
+                  </div>
                 </div>
               </div>
               <button
@@ -540,7 +572,9 @@ export const AdminKycReviewPage: React.FC = () => {
                   <span className="text-xs font-semibold text-slate-500">جاري فك تشفير وتجهيز المعاينة...</span>
                 </div>
               ) : previewUrl ? (
-                previewUrl.toLowerCase().includes('.pdf') ? (
+                (previewDoc.mimeType === 'application/pdf' ||
+                previewDoc.originalFileName?.toLowerCase().endsWith('.pdf') ||
+                previewUrl.toLowerCase().includes('.pdf')) ? (
                   <iframe
                     src={previewUrl}
                     title="معاينة المستند"

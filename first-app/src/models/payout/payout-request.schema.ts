@@ -8,6 +8,7 @@ export enum PayoutRequestStatusEnum {
   PROCESSING = 'PROCESSING',
   COMPLETED = 'COMPLETED',
   REJECTED = 'REJECTED',
+  FAILED = 'FAILED',
 }
 
 @Schema({ timestamps: true })
@@ -46,6 +47,36 @@ export class PayoutRequest {
   @Prop({ type: String, default: null })
   gatewayReference?: string;
 
+  @Prop({ type: String, default: null })
+  clientReferenceId?: string;
+
+  @Prop({ type: String, default: null })
+  providerTransactionId?: string;
+
+  @Prop({ type: String, default: null })
+  idempotencyKey?: string;
+
+  @Prop({ type: String, default: null })
+  idempotencyFingerprint?: string;
+
+  @Prop({ type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null })
+  requestedById?: Types.ObjectId;
+
+  @Prop({ type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null })
+  approvedById?: Types.ObjectId;
+
+  @Prop({ type: Date, default: null })
+  approvedAt?: Date;
+
+  @Prop({ type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null })
+  rejectedById?: Types.ObjectId;
+
+  @Prop({ type: Date, default: null })
+  rejectedAt?: Date;
+
+  @Prop({ type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null })
+  processedById?: Types.ObjectId;
+
   @Prop({ type: Date, default: Date.now })
   requestedAt: Date;
 
@@ -54,9 +85,42 @@ export class PayoutRequest {
 
   @Prop({ type: String, default: null })
   rejectionReason?: string;
+
+  @Prop({ type: String, default: null })
+  failureReason?: string;
+
+  @Prop({ type: String, default: null })
+  adminNotes?: string;
+
+  @Prop({ type: Number, default: 0 })
+  reconciliationGeneration?: number;
 }
 
 export const PayoutRequestSchema = SchemaFactory.createForClass(PayoutRequest);
 
 PayoutRequestSchema.index({ sellingEntityId: 1, status: 1, createdAt: -1 });
+PayoutRequestSchema.index(
+  { sellingEntityId: 1, idempotencyKey: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { idempotencyKey: { $type: 'string', $gt: '' } },
+    name: 'idx_payout_entity_idempotency_partial',
+  },
+);
+PayoutRequestSchema.index(
+  { clientReferenceId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { clientReferenceId: { $type: 'string', $gt: '' } },
+    name: 'idx_payout_client_ref_unique',
+  },
+);
+PayoutRequestSchema.index(
+  { providerTransactionId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { providerTransactionId: { $type: 'string', $gt: '' } },
+    name: 'idx_payout_provider_tx_unique',
+  },
+);
 

@@ -13,6 +13,7 @@ import { LedgerMongoModule } from '../../shared/modules/ledger.mongo.module';
 import { EscrowMongoModule } from '../../shared/modules/escrow.mongo.module';
 import { PayoutMongoModule } from '../../shared/modules/payout.mongo.module';
 import { SellerPayoutMongoModule } from '../../shared/modules/seller-payout.mongo.module';
+import { SellerPayoutModule } from '../seller-payout/seller-payout.module';
 import { PaymentMongoModule } from '../../shared/modules/payment.mongo.module';
 import { ReturnMongoModule } from '../../shared/modules/return.mongo.module';
 
@@ -28,6 +29,7 @@ import { ReturnMongoModule } from '../../shared/modules/return.mongo.module';
     EscrowMongoModule,
     PayoutMongoModule,
     SellerPayoutMongoModule,
+    SellerPayoutModule,
     PaymentMongoModule,
     ReturnMongoModule,
   ],

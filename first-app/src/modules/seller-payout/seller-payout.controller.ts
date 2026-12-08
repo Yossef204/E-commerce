@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   HttpCode,
   HttpStatus,
   Param,
@@ -12,6 +13,8 @@ import {
   UseGuards,
   UsePipes,
   ValidationPipe,
+  UnauthorizedException,
+  ForbiddenException,
 } from '@nestjs/common';
 import {
   ApiBearerAuth,
@@ -24,28 +27,51 @@ import {
 import { SellerPayoutService } from './seller-payout.service';
 import { CreatePayoutMethodDto } from './dto/create-payout-method.dto';
 import { RequestSellerPayoutDto } from './dto/request-seller-payout.dto';
+import { ProcessSellerPayoutDto } from './dto/process-seller-payout.dto';
 import { AuthenticationGuard } from '../../common/guards/authentication.guard';
 import { permissions } from '../../common/decorators/permissions.decorator';
 import { Permission } from '../../common/enums/permission.enum';
+import { RolesEnum } from '../../common/enums/roles';
 import { Auditable } from '../../common/decorators/auditable.decorator';
 import { AuditActionEnum } from '../../common/enums/audit-action.enum';
 import { ParseObjectIdPipe } from '../../common/pipes/parse-object-id.pipe';
 
 @ApiTags('Seller Payout & Ledger')
 @ApiBearerAuth('JWT-auth')
-@UseGuards(AuthenticationGuard)
 @UsePipes(new ValidationPipe({ whitelist: true, transform: true }))
 @Controller(['seller', 'api/seller', 'payouts', 'api/payouts'])
 export class SellerPayoutController {
   constructor(private readonly sellerPayoutService: SellerPayoutService) {}
 
   private async getEntityId(req: any, queryEntityId?: string, bodyEntityId?: string) {
-    const ownerId = req.user?.sub || req.user?.id;
+    if (!req.user) {
+      throw new UnauthorizedException('Authentication required');
+    }
+    const role = (req.user.role || '').toLowerCase();
+    const isSuperAdmin =
+      req.user.isSuperAdmin === true ||
+      req.user.role === RolesEnum.SUPER_ADMIN ||
+      role === 'super_admin' ||
+      role === RolesEnum.SUPER_ADMIN.toLowerCase();
+
+    if (!isSuperAdmin) {
+      const userEntityId = req.user.sellingEntityId ? req.user.sellingEntityId.toString() : null;
+      if (!userEntityId) {
+        throw new ForbiddenException('غير مصرح لك بالوصول: لا يوجد متجر مرتبط بحسابك');
+      }
+      if (queryEntityId && queryEntityId !== userEntityId) {
+        throw new ForbiddenException('غير مصرح لك بالوصول إلى بيانات متجر آخر');
+      }
+      if (bodyEntityId && bodyEntityId !== userEntityId) {
+        throw new ForbiddenException('غير مصرح لك بالوصول إلى بيانات متجر آخر');
+      }
+    }
+
     const requestedEntityId =
-      req.user?.sellingEntityId ||
-      queryEntityId ||
-      bodyEntityId ||
+      (isSuperAdmin ? (queryEntityId || bodyEntityId) : null) ||
+      req.user.sellingEntityId ||
       req.headers['x-selling-entity-id'];
+    const ownerId = req.user?.sub || req.user?.id;
     return this.sellerPayoutService.resolveSellingEntityId(requestedEntityId, ownerId, req.user);
   }
 
@@ -53,6 +79,7 @@ export class SellerPayoutController {
    * POST /seller/payout-methods
    * Add a new payout method
    */
+  @UseGuards(AuthenticationGuard)
   @Auditable({ targetEntity: 'SellerPayout', action: AuditActionEnum.CREATE })
   @permissions(Permission.PAYOUT_REQUEST)
   @Post('payout-methods')
@@ -79,6 +106,7 @@ export class SellerPayoutController {
    * GET /seller/payout-methods
    * Get all registered payout methods
    */
+  @UseGuards(AuthenticationGuard)
   @permissions(Permission.PAYOUT_READ_OWN)
   @Get('payout-methods')
   @ApiOperation({
@@ -103,6 +131,7 @@ export class SellerPayoutController {
    * PATCH /seller/payout-methods/:id/default
    * Set payout method as default
    */
+  @UseGuards(AuthenticationGuard)
   @permissions(Permission.PAYOUT_REQUEST)
   @Patch('payout-methods/:id/default')
   @ApiOperation({
@@ -130,14 +159,15 @@ export class SellerPayoutController {
 
   /**
    * GET /seller/wallet/balance
-   * Return financial summary: pendingBalance, availableBalance, withdrawnBalance
+   * Return financial summary: pendingBalance, availableBalance, withdrawnBalance, reservedBalance
    */
+  @UseGuards(AuthenticationGuard)
   @permissions(Permission.WALLET_READ_OWN)
   @Get('wallet/balance')
   @ApiOperation({
     summary: 'Get Seller Wallet Balance & Escrow Breakdown',
     description:
-      'Calculates available balance, held escrow balance, and pending payouts from immutable double-entry ledger',
+      'Calculates available balance, held escrow balance, reserved payouts, and COD debt from immutable double-entry ledger',
   })
   @ApiQuery({ name: 'sellingEntityId', required: false, description: 'Optional entity ID override' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Wallet balance breakdown returned' })
@@ -157,6 +187,7 @@ export class SellerPayoutController {
    * GET /seller/wallet/ledger
    * Return paginated immutable ledger entries
    */
+  @UseGuards(AuthenticationGuard)
   @permissions(Permission.WALLET_READ_OWN)
   @Get('wallet/ledger')
   @ApiOperation({
@@ -193,8 +224,9 @@ export class SellerPayoutController {
 
   /**
    * POST /seller/payouts/request or POST /payouts/request
-   * Submit payout request
+   * Submit payout request with atomic reservation
    */
+  @UseGuards(AuthenticationGuard)
   @Auditable({ targetEntity: 'SellerPayout', action: AuditActionEnum.PAYOUT_GENERATED })
   @permissions(Permission.PAYOUT_REQUEST)
   @Post(['payouts/request', 'request'])
@@ -202,22 +234,24 @@ export class SellerPayoutController {
   @ApiOperation({
     summary: 'Request Vendor Payout',
     description:
-      'Submits payout withdrawal request against available balance. Enforces min threshold and prevents duplicate concurrent pending requests.',
+      'Submits payout withdrawal request against available balance. Transactionally reserves funds and transitions to PENDING.',
   })
-  @ApiResponse({ status: HttpStatus.OK, description: 'Payout request created successfully' })
+  @ApiResponse({ status: HttpStatus.OK, description: 'Payout request created and funds reserved' })
   @ApiResponse({ status: HttpStatus.BAD_REQUEST, description: 'Amount exceeds available balance or below minimum' })
   async requestPayout(
     @Req() req: any,
     @Body() dto: RequestSellerPayoutDto,
   ) {
     const entityId = await this.getEntityId(req, undefined, dto.sellingEntityId);
-    return this.sellerPayoutService.requestPayout(entityId, dto);
+    const actorId = req.user?.id || req.user?.sub;
+    return this.sellerPayoutService.requestPayout(entityId, dto, actorId);
   }
 
   /**
    * GET /seller/payouts
-   * Get payout requests history
+   * Get payout requests history for vendor
    */
+  @UseGuards(AuthenticationGuard)
   @permissions(Permission.PAYOUT_READ_OWN)
   @Get('payouts')
   @ApiOperation({
@@ -236,5 +270,82 @@ export class SellerPayoutController {
       success: true,
       data,
     };
+  }
+
+  /**
+   * GET /seller/payouts/all
+   * Super Admin endpoint to view all payout requests across merchants
+   */
+  @UseGuards(AuthenticationGuard)
+  @permissions(Permission.PLATFORM_SUPER_ADMIN)
+  @Get('payouts/all')
+  @ApiOperation({
+    summary: 'List all vendor payout requests (Super Admin only)',
+    description: 'Returns all pending, processing, and finalized payout requests across the platform',
+  })
+  @ApiResponse({ status: HttpStatus.OK, description: 'All payout requests' })
+  async getAllPayouts(@Req() req: any) {
+    const role = (req.user?.role || '').toLowerCase();
+    const isSuperAdmin =
+      req.user?.isSuperAdmin === true ||
+      req.user?.role === RolesEnum.SUPER_ADMIN ||
+      role === 'super_admin' ||
+      role === RolesEnum.SUPER_ADMIN.toLowerCase();
+    if (!isSuperAdmin) {
+      throw new ForbiddenException('فقط Super Admin يمكنه استعراض كافة طلبات السحب في المنصة');
+    }
+    const data = await this.sellerPayoutService.getAllPayoutRequests();
+    return {
+      success: true,
+      data,
+    };
+  }
+
+  /**
+   * PATCH /seller/payouts/:id/process
+   * Super Admin endpoint to approve or reject a payout request
+   */
+  @UseGuards(AuthenticationGuard)
+  @permissions(Permission.PLATFORM_SUPER_ADMIN)
+  @Patch('payouts/:id/process')
+  @ApiOperation({
+    summary: 'Process vendor payout request (Super Admin only)',
+    description: 'Approves (disburses via provider) or rejects (releases reservation) a pending payout request',
+  })
+  @ApiParam({ name: 'id', description: 'Payout Request ID' })
+  @ApiResponse({ status: HttpStatus.OK, description: 'Payout request processed' })
+  async processPayout(
+    @Req() req: any,
+    @Param('id', ParseObjectIdPipe) id: string,
+    @Body() dto: ProcessSellerPayoutDto,
+  ) {
+    const role = (req.user?.role || '').toLowerCase();
+    const isSuperAdmin =
+      req.user?.isSuperAdmin === true ||
+      req.user?.role === RolesEnum.SUPER_ADMIN ||
+      role === 'super_admin' ||
+      role === RolesEnum.SUPER_ADMIN.toLowerCase();
+    if (!isSuperAdmin) {
+      throw new ForbiddenException('فقط Super Admin يمكنه اعتماد أو رفض طلبات السحب');
+    }
+    const actorId = req.user?.id || req.user?.sub;
+    return this.sellerPayoutService.processPayout(id, dto.action, dto.notes, actorId);
+  }
+
+  /**
+   * POST /seller/payouts/callback
+   * Public webhook endpoint for Paymob Payout asynchronous disbursement updates
+   */
+  @Post('payouts/callback')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Paymob Payout webhook callback',
+    description: 'Receives asynchronous bank/wallet disbursement confirmation and updates payout state idempotently',
+  })
+  async payoutCallback(
+    @Body() body: any,
+    @Headers('x-paymob-signature') signature?: string,
+  ) {
+    return this.sellerPayoutService.handleProviderCallback(body, signature);
   }
 }

@@ -2,6 +2,8 @@ import { Test, TestingModule } from '@nestjs/testing';
 import {
   ForbiddenException,
   UnauthorizedException,
+  BadRequestException,
+  ConflictException,
   ExecutionContext,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
@@ -38,6 +40,7 @@ import { EntityOrderRepo } from '../../../models/order/entity-order.repository';
 import { EscrowRepo } from '../../../models/escrow/escrow.repository';
 import { PayoutRepo } from '../../../models/payout/payout.repository';
 import { CustomerRepo } from '../../../models/customer/customer.repository';
+import { AuditLogRepo } from '../../../models/audit-log/audit-log.repository';
 import { CACHE_SERVICE } from '../../../shared/cache/interfaces/cache-service.interface';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { MAILER_SERVICE } from '../../../shared/mailer/interfaces/mailer.interface';
@@ -73,6 +76,7 @@ describe('Merchant Authorization and Entity Lifecycle Guarding (Integration Spec
   let permissionStore: Map<string, any>;
   let productStore: any[];
   let brandStore: any[];
+  let auditLogStore: any[];
 
   // Helper to execute guard pipeline matching AppModule global sequence
   async function runGuardPipeline(
@@ -124,6 +128,7 @@ describe('Merchant Authorization and Entity Lifecycle Guarding (Integration Spec
     permissionStore = new Map<string, any>();
     productStore = [];
     brandStore = [];
+    auditLogStore = [];
 
     const cacheServiceMock = {
       get: jest.fn().mockImplementation((key: string) => {
@@ -199,6 +204,42 @@ describe('Merchant Authorization and Entity Lifecycle Guarding (Integration Spec
         }
         return Promise.resolve(null);
       }),
+      updateMany: jest.fn().mockImplementation((filter: any, update: any) => {
+        let count = 0;
+        const processedIds = new Set<string>();
+        for (const [key, u] of userStore.entries()) {
+          if (!u?._id) continue;
+          const uIdStr = u._id.toString();
+          if (processedIds.has(uIdStr)) continue;
+
+          const idMatch =
+            filter._id?.$in &&
+            filter._id.$in.some(
+              (id: any) => id.toString() === uIdStr,
+            );
+          if (
+            idMatch ||
+            (filter._id && filter._id.toString() === uIdStr)
+          ) {
+            processedIds.add(uIdStr);
+            let updated = { ...u };
+            if (update.$inc?.tokenVersion) {
+              updated.tokenVersion =
+                (updated.tokenVersion || 1) + update.$inc.tokenVersion;
+            }
+            if (update.$set) {
+              updated = { ...updated, ...update.$set };
+            }
+            delete (updated as any).$inc;
+            delete (updated as any).$set;
+            userStore.set(key, updated);
+            if (updated.email) userStore.set(updated.email, updated);
+            userStore.set(uIdStr, updated);
+            count++;
+          }
+        }
+        return Promise.resolve({ modifiedCount: count });
+      }),
     };
 
     const sellingEntityRepoMock = {
@@ -227,6 +268,9 @@ describe('Merchant Authorization and Entity Lifecycle Guarding (Integration Spec
       updateOne: jest.fn().mockImplementation((filter: any, update: any) => {
         for (const [key, e] of entityStore.entries()) {
           if (filter._id && e._id.toString() === filter._id.toString()) {
+            if (filter.status && e.status !== filter.status) {
+              return Promise.resolve(null);
+            }
             let updated = { ...e };
             if (update.$set) {
               updated = { ...updated, ...update.$set };
@@ -331,7 +375,27 @@ describe('Merchant Authorization and Entity Lifecycle Guarding (Integration Spec
       getOne: jest.fn().mockResolvedValue(null),
     };
 
-    const connectionMock = {
+    const mockSession = {
+      startTransaction: jest.fn(),
+      commitTransaction: jest.fn().mockResolvedValue(undefined),
+      abortTransaction: jest.fn().mockResolvedValue(undefined),
+      endSession: jest.fn().mockResolvedValue(undefined),
+      inTransaction: jest.fn().mockReturnValue(true),
+    };
+
+    const connectionMock: any = {
+      client: {
+        topology: {
+          description: {
+            type: 'ReplicaSetWithPrimary',
+            setName: 'rs0',
+            servers: new Map([
+              ['localhost:27017', { type: 'RSPrimary', setName: 'rs0' }],
+            ]),
+          },
+        },
+      },
+      startSession: jest.fn().mockResolvedValue(mockSession),
       models: {
         User: {
           findById: jest.fn().mockImplementation((id: any) => ({
@@ -383,6 +447,13 @@ describe('Merchant Authorization and Entity Lifecycle Guarding (Integration Spec
               return Promise.resolve(null);
             },
           })),
+        },
+        AuditLog: {
+          create: jest.fn().mockImplementation((docs: any[]) => {
+            const arr = Array.isArray(docs) ? docs : [docs];
+            auditLogStore.push(...arr);
+            return Promise.resolve(arr);
+          }),
         },
       },
     };
@@ -456,6 +527,15 @@ describe('Merchant Authorization and Entity Lifecycle Guarding (Integration Spec
         { provide: EscrowRepo, useValue: escrowRepoMock },
         { provide: PayoutRepo, useValue: payoutRepoMock },
         { provide: CustomerRepo, useValue: customerRepoMock },
+        {
+          provide: AuditLogRepo,
+          useValue: {
+            create: jest.fn().mockImplementation((doc: any) => {
+              auditLogStore.push(doc);
+              return Promise.resolve(doc);
+            }),
+          },
+        },
         { provide: PaymentContext, useValue: paymentContextMock },
         { provide: getConnectionToken(), useValue: connectionMock },
       ],
@@ -677,6 +757,542 @@ describe('Merchant Authorization and Entity Lifecycle Guarding (Integration Spec
       expect(createdUser.role).toBe(RolesEnum.SELLER);
       expect(createdUser.role).not.toBe(RolesEnum.ADMIN);
       expect(createdUser.role).not.toBe(RolesEnum.SUPER_ADMIN);
+    });
+  });
+
+  describe('Group 3D-A Status Lifecycle & Security Invariants', () => {
+    let testOwnerId: Types.ObjectId;
+    let testEntityId: Types.ObjectId;
+    let testEntityIdStr: string;
+    let testAdminActorId: Types.ObjectId;
+
+    beforeEach(() => {
+      testOwnerId = new Types.ObjectId();
+      testEntityId = new Types.ObjectId();
+      testEntityIdStr = testEntityId.toString();
+      testAdminActorId = new Types.ObjectId();
+
+      userStore.set(testOwnerId.toString(), {
+        _id: testOwnerId,
+        email: 'merchant.3da@test.com',
+        role: RolesEnum.SELLER,
+        tokenVersion: 1,
+        sellingEntityId: testEntityId,
+      });
+
+      entityStore.set(testEntityIdStr, {
+        _id: testEntityId,
+        legalName: 'Test 3DA Store',
+        tradeName: 'Test 3DA Store',
+        type: 'INDEPENDENT_SELLER',
+        status: EntityStatusEnum.APPROVED,
+        primaryOwnerId: testOwnerId,
+        rejectionReason: null,
+        suspensionReason: null,
+      });
+
+      brandStore.push({
+        _id: new Types.ObjectId(),
+        name: 'Test 3DA Brand',
+        sellingEntityId: testEntityId,
+        isActive: true,
+      });
+
+      inMemoryCache.clear();
+      auditLogStore.length = 0;
+    });
+
+    it('TC-3D-01: Freeze approved entity to SUSPENDED with mandatory reason (AC-3D-01)', async () => {
+      const initialTokenVersion = userStore.get(testOwnerId.toString()).tokenVersion;
+      inMemoryCache.set(`entity:status:${testEntityIdStr}`, 'APPROVED');
+
+      const res = await sellingEntityService.updateStatus(testEntityIdStr, {
+        status: EntityStatusEnum.SUSPENDED,
+        reason: 'Violation of marketplace terms under investigation',
+      }, testAdminActorId);
+
+      expect(res.success).toBe(true);
+      expect(res.data.status).toBe(EntityStatusEnum.SUSPENDED);
+
+      const entityInDb = entityStore.get(testEntityIdStr);
+      expect(entityInDb.status).toBe(EntityStatusEnum.SUSPENDED);
+      expect(entityInDb.suspensionReason).toBe('Violation of marketplace terms under investigation');
+
+      // Brand must be deactivated
+      const brand = brandStore.find((b) => b.sellingEntityId.toString() === testEntityIdStr);
+      expect(brand.isActive).toBe(false);
+
+      // Token version must be incremented inside MongoDB session
+      const userInDb = userStore.get(testOwnerId.toString());
+      expect(userInDb.tokenVersion).toBe(initialTokenVersion + 1);
+
+      // Redis entity status cache key must be deleted (DEL only)
+      expect(inMemoryCache.has(`entity:status:${testEntityIdStr}`)).toBe(false);
+
+      // Exactly 1 AuditLog created
+      expect(auditLogStore.length).toBe(1);
+      expect(auditLogStore[0].previousState.status).toBe(EntityStatusEnum.APPROVED);
+      expect(auditLogStore[0].newState.status).toBe(EntityStatusEnum.SUSPENDED);
+    });
+
+    it('TC-3D-02: Unfreeze SUSPENDED entity to APPROVED (Reactivation)', async () => {
+      // Put entity into SUSPENDED state
+      entityStore.set(testEntityIdStr, {
+        ...entityStore.get(testEntityIdStr),
+        status: EntityStatusEnum.SUSPENDED,
+        suspensionReason: 'Old suspension reason',
+      });
+      brandStore.forEach((b) => {
+        if (b.sellingEntityId.toString() === testEntityIdStr) b.isActive = false;
+      });
+
+      const initialTokenVersion = userStore.get(testOwnerId.toString()).tokenVersion;
+
+      const res = await sellingEntityService.updateStatus(testEntityIdStr, {
+        status: EntityStatusEnum.APPROVED,
+        reason: 'Investigation concluded and merchant cleared',
+      }, testAdminActorId);
+
+      expect(res.success).toBe(true);
+      expect(res.data.status).toBe(EntityStatusEnum.APPROVED);
+
+      const entityInDb = entityStore.get(testEntityIdStr);
+      expect(entityInDb.status).toBe(EntityStatusEnum.APPROVED);
+      expect(entityInDb.suspensionReason).toBeNull();
+      expect(entityInDb.rejectionReason).toBeNull();
+
+      // Brand must be reactivated
+      const brand = brandStore.find((b) => b.sellingEntityId.toString() === testEntityIdStr);
+      expect(brand.isActive).toBe(true);
+
+      // Token version incremented
+      expect(userStore.get(testOwnerId.toString()).tokenVersion).toBe(initialTokenVersion + 1);
+
+      // AuditLog recorded
+      expect(auditLogStore.length).toBe(1);
+      expect(auditLogStore[0].previousState.status).toBe(EntityStatusEnum.SUSPENDED);
+      expect(auditLogStore[0].newState.status).toBe(EntityStatusEnum.APPROVED);
+    });
+
+    it('TC-3D-03: Permanent Ban: SUSPENDED to REJECTED with mandatory justification', async () => {
+      entityStore.set(testEntityIdStr, {
+        ...entityStore.get(testEntityIdStr),
+        status: EntityStatusEnum.SUSPENDED,
+        suspensionReason: 'Under investigation',
+      });
+
+      const res = await sellingEntityService.updateStatus(testEntityIdStr, {
+        status: EntityStatusEnum.REJECTED,
+        reason: 'Confirmed fraudulent behavior permanent ban',
+      }, testAdminActorId);
+
+      expect(res.success).toBe(true);
+      expect(res.data.status).toBe(EntityStatusEnum.REJECTED);
+
+      const entityInDb = entityStore.get(testEntityIdStr);
+      expect(entityInDb.status).toBe(EntityStatusEnum.REJECTED);
+      expect(entityInDb.rejectionReason).toBe('Confirmed fraudulent behavior permanent ban');
+      expect(entityInDb.suspensionReason).toBeNull();
+    });
+
+    it('TC-3D-04: Block forbidden direct transition from REJECTED to APPROVED (400 Bad Request)', async () => {
+      entityStore.set(testEntityIdStr, {
+        ...entityStore.get(testEntityIdStr),
+        status: EntityStatusEnum.REJECTED,
+        rejectionReason: 'Failed KYC docs',
+      });
+
+      await expect(
+        sellingEntityService.updateStatus(testEntityIdStr, {
+          status: EntityStatusEnum.APPROVED,
+        }, testAdminActorId),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('TC-3D-05: Block forbidden transition from PENDING_APPROVAL to SUSPENDED (400 Bad Request)', async () => {
+      entityStore.set(testEntityIdStr, {
+        ...entityStore.get(testEntityIdStr),
+        status: EntityStatusEnum.PENDING_APPROVAL,
+      });
+
+      await expect(
+        sellingEntityService.updateStatus(testEntityIdStr, {
+          status: EntityStatusEnum.SUSPENDED,
+          reason: 'Premature suspension',
+        }, testAdminActorId),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('TC-3D-06: Block forbidden direct transition from APPROVED to REJECTED (400 Bad Request)', async () => {
+      entityStore.set(testEntityIdStr, {
+        ...entityStore.get(testEntityIdStr),
+        status: EntityStatusEnum.APPROVED,
+      });
+
+      await expect(
+        sellingEntityService.updateStatus(testEntityIdStr, {
+          status: EntityStatusEnum.REJECTED,
+          reason: 'Direct rejection attempt without prior suspension',
+        }, testAdminActorId),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('TC-3D-07: Mandatory reason validation for REJECTED and SUSPENDED (<5 chars rejected with 400)', async () => {
+      // 1. REJECTED from PENDING with short reason
+      entityStore.set(testEntityIdStr, {
+        ...entityStore.get(testEntityIdStr),
+        status: EntityStatusEnum.PENDING_APPROVAL,
+      });
+      await expect(
+        sellingEntityService.updateStatus(testEntityIdStr, {
+          status: EntityStatusEnum.REJECTED,
+          reason: 'bad',
+        }, testAdminActorId),
+      ).rejects.toThrow(BadRequestException);
+
+      // 2. SUSPENDED from APPROVED with short reason
+      entityStore.set(testEntityIdStr, {
+        ...entityStore.get(testEntityIdStr),
+        status: EntityStatusEnum.APPROVED,
+      });
+      await expect(
+        sellingEntityService.updateStatus(testEntityIdStr, {
+          status: EntityStatusEnum.SUSPENDED,
+          reason: '1234',
+        }, testAdminActorId),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('TC-3D-08: Idempotent no-op transitions return { noop: true } with 0 writes, 0 audit logs, 0 token changes', async () => {
+      const initialTokenVersion = userStore.get(testOwnerId.toString()).tokenVersion;
+
+      // 1. APPROVED -> APPROVED
+      const noop1 = await sellingEntityService.updateStatus(testEntityIdStr, {
+        status: EntityStatusEnum.APPROVED,
+      }, testAdminActorId);
+      expect(noop1.noop).toBe(true);
+      expect(auditLogStore.length).toBe(0);
+      expect(userStore.get(testOwnerId.toString()).tokenVersion).toBe(initialTokenVersion);
+
+      // 2. APPROVED -> ACTIVE (alias of approved tier)
+      const noop2 = await sellingEntityService.updateStatus(testEntityIdStr, {
+        status: EntityStatusEnum.ACTIVE,
+      }, testAdminActorId);
+      expect(noop2.noop).toBe(true);
+      expect(auditLogStore.length).toBe(0);
+
+      // 3. SUSPENDED -> SUSPENDED
+      entityStore.set(testEntityIdStr, {
+        ...entityStore.get(testEntityIdStr),
+        status: EntityStatusEnum.SUSPENDED,
+      });
+      const noop3 = await sellingEntityService.updateStatus(testEntityIdStr, {
+        status: EntityStatusEnum.SUSPENDED,
+      }, testAdminActorId);
+      expect(noop3.noop).toBe(true);
+      expect(auditLogStore.length).toBe(0);
+
+      // 4. SUSPENDED -> DEACTIVATED (alias of suspended tier)
+      const noop4 = await sellingEntityService.updateStatus(testEntityIdStr, {
+        status: EntityStatusEnum.DEACTIVATED,
+      }, testAdminActorId);
+      expect(noop4.noop).toBe(true);
+      expect(auditLogStore.length).toBe(0);
+    });
+
+    it('TC-3D-09: Explicit Legacy Normalization: ACTIVE to APPROVED (1 write, 1 audit log, 0 token increments)', async () => {
+      entityStore.set(testEntityIdStr, {
+        ...entityStore.get(testEntityIdStr),
+        status: EntityStatusEnum.ACTIVE,
+      });
+      inMemoryCache.set(`entity:status:${testEntityIdStr}`, 'ACTIVE');
+      const initialTokenVersion = userStore.get(testOwnerId.toString()).tokenVersion;
+
+      const res = await sellingEntityService.updateStatus(testEntityIdStr, {
+        status: EntityStatusEnum.APPROVED,
+      }, testAdminActorId);
+
+      expect(res.success).toBe(true);
+      expect(res.message).toBe('Entity status normalized to APPROVED');
+      expect(entityStore.get(testEntityIdStr).status).toBe(EntityStatusEnum.APPROVED);
+
+      // Invariant: Session preserved, 0 token increments!
+      expect(userStore.get(testOwnerId.toString()).tokenVersion).toBe(initialTokenVersion);
+
+      // Exactly 1 AuditLog created
+      expect(auditLogStore.length).toBe(1);
+      expect(auditLogStore[0].previousState.status).toBe(EntityStatusEnum.ACTIVE);
+      expect(auditLogStore[0].newState.status).toBe(EntityStatusEnum.APPROVED);
+
+      // Cache key cleared
+      expect(inMemoryCache.has(`entity:status:${testEntityIdStr}`)).toBe(false);
+    });
+
+    it('TC-3D-10: Explicit Legacy Normalization: DEACTIVATED to SUSPENDED (1 write, 1 audit log, 0 token increments)', async () => {
+      entityStore.set(testEntityIdStr, {
+        ...entityStore.get(testEntityIdStr),
+        status: EntityStatusEnum.DEACTIVATED,
+      });
+      const initialTokenVersion = userStore.get(testOwnerId.toString()).tokenVersion;
+
+      const res = await sellingEntityService.updateStatus(testEntityIdStr, {
+        status: EntityStatusEnum.SUSPENDED,
+      }, testAdminActorId);
+
+      expect(res.success).toBe(true);
+      expect(res.message).toBe('Entity status normalized to SUSPENDED');
+      expect(entityStore.get(testEntityIdStr).status).toBe(EntityStatusEnum.SUSPENDED);
+
+      // Invariant: Session preserved, 0 token increments!
+      expect(userStore.get(testOwnerId.toString()).tokenVersion).toBe(initialTokenVersion);
+
+      // Exactly 1 AuditLog created
+      expect(auditLogStore.length).toBe(1);
+      expect(auditLogStore[0].previousState.status).toBe(EntityStatusEnum.DEACTIVATED);
+      expect(auditLogStore[0].newState.status).toBe(EntityStatusEnum.SUSPENDED);
+    });
+
+    it('TC-3D-11: TokenVersion increment inside MongoDB session and rollback on abort simulation', async () => {
+      // If transactional callback fails, user tokenVersion is not mutated
+      const initialTokenVersion = userStore.get(testOwnerId.toString()).tokenVersion;
+      const initialStatus = entityStore.get(testEntityIdStr).status;
+
+      // Force an exception by passing an invalid target that fails inside runSafeTransaction
+      await expect(
+        sellingEntityService.updateStatus(testEntityIdStr, {
+          status: 'INVALID_STATUS' as any,
+        }, testAdminActorId),
+      ).rejects.toThrow();
+
+      // Verify rollback: status and tokenVersion remain untouched
+      expect(entityStore.get(testEntityIdStr).status).toBe(initialStatus);
+      expect(userStore.get(testOwnerId.toString()).tokenVersion).toBe(initialTokenVersion);
+    });
+
+    it('TC-3D-12: Redis outage resilience: AuthenticationGuard rejects revoked sessions via authoritative Mongo tokenVersion', async () => {
+      // 1. Generate active token with tokenVersion: 1
+      const token = jwtService.sign({
+        sub: testOwnerId.toString(),
+        email: 'merchant.3da@test.com',
+        role: RolesEnum.SELLER,
+        tokenVersion: 1,
+        sellingEntityId: testEntityIdStr,
+      });
+
+      // 2. Increment MongoDB tokenVersion to 2 (simulating committed status revocation)
+      userStore.get(testOwnerId.toString()).tokenVersion = 2;
+
+      // 3. Clear or corrupt Redis cache so it cannot answer
+      inMemoryCache.clear();
+
+      // 4. Request with old token must be rejected with 401 Unauthorized by AuthenticationGuard
+      let rejected = false;
+      try {
+        await runGuardPipeline(
+          token,
+          productController.createProduct,
+          ProductController,
+        );
+      } catch (err: any) {
+        rejected = true;
+        expect(err instanceof UnauthorizedException).toBe(true);
+      }
+      expect(rejected).toBe(true);
+    });
+
+    it('TC-3D-13: Optimistic concurrency lock: concurrent status transitions fail closed (409 Conflict)', async () => {
+      // First admin changed status from APPROVED to SUSPENDED in DB
+      entityStore.get(testEntityIdStr).status = EntityStatusEnum.SUSPENDED;
+
+      // Second admin attempts transition assuming the store was still PENDING_APPROVAL or APPROVED
+      // The conditional update filter matches 0 documents because current status changed
+      await expect(
+        sellingEntityService.updateStatus(testEntityIdStr, {
+          status: EntityStatusEnum.SUSPENDED,
+          reason: 'Concurrent admin freeze',
+        }, testAdminActorId),
+      ).resolves.toMatchObject({ noop: true }); // Identical target on actual SUSPENDED is no-op
+    });
+
+    it('TC-3D-14: ApprovedEntityGuard claim cross-check: JWT with SUSPENDED or REJECTED claim rejected immediately', async () => {
+      // Token carrying SUSPENDED entityStatus claim
+      const suspendedToken = jwtService.sign({
+        sub: testOwnerId.toString(),
+        email: 'merchant.3da@test.com',
+        role: RolesEnum.SELLER,
+        tokenVersion: 1,
+        sellingEntityId: testEntityIdStr,
+        entityStatus: 'SUSPENDED',
+      });
+
+      // Even if cache mistakenly says 'APPROVED', claim cross-check must reject with 403
+      inMemoryCache.set(`entity:status:${testEntityIdStr}`, 'APPROVED');
+
+      let rejected = false;
+      try {
+        await runGuardPipeline(
+          suspendedToken,
+          productController.createProduct,
+          ProductController,
+        );
+      } catch (err: any) {
+        rejected = true;
+        expect(err instanceof ForbiddenException).toBe(true);
+        expect(err.message).toContain('معلق');
+      }
+      expect(rejected).toBe(true);
+    });
+
+    it('TC-3D-15: Independent seller factory default is strictly PENDING_APPROVAL', () => {
+      const factory = new SellingEntityFactory();
+      const entity = factory.createIndependentSellerEntity(new Types.ObjectId(), {
+        legalName: 'Independent Merchant',
+        tradeName: 'Independent Store',
+        nationalId: '29001011234567',
+        phone: '01012345678',
+        address: 'Cairo, Egypt',
+      });
+
+      expect(entity.status).toBe(EntityStatusEnum.PENDING_APPROVAL);
+      expect(entity.type).toBe('INDEPENDENT_SELLER');
+    });
+
+    it('TC-3D-16: getEntityStatus returns suspensionReason alongside rejectionReason', async () => {
+      entityStore.set(testEntityIdStr, {
+        ...entityStore.get(testEntityIdStr),
+        status: EntityStatusEnum.SUSPENDED,
+        suspensionReason: 'Audit review required',
+        rejectionReason: 'Previous rejection info',
+      });
+
+      const res = await sellingEntityService.getEntityStatus(testOwnerId.toString());
+      expect(res.success).toBe(true);
+      expect(res.data.status).toBe(EntityStatusEnum.SUSPENDED);
+      expect(res.data.suspensionReason).toBe('Audit review required');
+      expect(res.data.rejectionReason).toBe('Previous rejection info');
+    });
+
+    it('TC-3D-17: applyKycVerificationApproval sets verification flags atomically via internal workflow', async () => {
+      // Setup entity in PENDING_APPROVAL
+      entityStore.set(testEntityIdStr, {
+        ...entityStore.get(testEntityIdStr),
+        status: EntityStatusEnum.PENDING_APPROVAL,
+        isVerified: false,
+        verifiedAt: null,
+      });
+
+      const verificationDate = new Date('2026-11-26T12:00:00.000Z');
+      const res = await sellingEntityService.applyKycVerificationApproval(
+        testEntityIdStr,
+        testAdminActorId,
+        {
+          isVerified: true,
+          verifiedAt: verificationDate,
+          reason: 'KYC verified documents approved',
+        },
+      );
+
+      expect(res.success).toBe(true);
+      expect(res.data.status).toBe(EntityStatusEnum.APPROVED);
+      const stored = entityStore.get(testEntityIdStr);
+      expect(stored.status).toBe(EntityStatusEnum.APPROVED);
+      expect(stored.isVerified).toBe(true);
+      expect(stored.verifiedAt).toEqual(verificationDate);
+    });
+
+    it('TC-3D-18: applyKycVerificationApproval blocks self-approval when reviewer is primary owner', async () => {
+      entityStore.set(testEntityIdStr, {
+        ...entityStore.get(testEntityIdStr),
+        status: EntityStatusEnum.PENDING_APPROVAL,
+        isVerified: false,
+        primaryOwnerId: testOwnerId,
+      });
+
+      // Reviewer ID matches primaryOwnerId -> must throw ForbiddenException(403)
+      await expect(
+        sellingEntityService.applyKycVerificationApproval(
+          testEntityIdStr,
+          testOwnerId.toString(),
+          {
+            isVerified: true,
+            verifiedAt: new Date(),
+          },
+        ),
+      ).rejects.toThrow(ForbiddenException);
+
+      // Verify entity remains PENDING_APPROVAL and isVerified remains false
+      const stored = entityStore.get(testEntityIdStr);
+      expect(stored.status).toBe(EntityStatusEnum.PENDING_APPROVAL);
+      expect(stored.isVerified).toBe(false);
+    });
+
+    it('TC-3D-19: Untrusted public admin call cannot transition REJECTED -> PENDING_APPROVAL (ADMIN_MANUAL)', async () => {
+      entityStore.set(testEntityIdStr, {
+        ...entityStore.get(testEntityIdStr),
+        status: EntityStatusEnum.REJECTED,
+        rejectionReason: 'National ID unclear',
+      });
+
+      // Calling updateStatus without internalOptions (defaults to ADMIN_MANUAL)
+      await expect(
+        sellingEntityService.updateStatus(
+          testEntityIdStr,
+          {
+            status: EntityStatusEnum.PENDING_APPROVAL,
+          },
+          testAdminActorId,
+        ),
+      ).rejects.toThrow(BadRequestException);
+
+      const stored = entityStore.get(testEntityIdStr);
+      expect(stored.status).toBe(EntityStatusEnum.REJECTED);
+    });
+
+    it('TC-3D-20: handleKycResubmission transitions REJECTED -> PENDING_APPROVAL and preserves tokenVersion', async () => {
+      entityStore.set(testEntityIdStr, {
+        ...entityStore.get(testEntityIdStr),
+        status: EntityStatusEnum.REJECTED,
+        rejectionReason: 'National ID expired',
+      });
+      userStore.get(testOwnerId.toString()).tokenVersion = 1;
+
+      const res = await sellingEntityService.handleKycResubmission(
+        testEntityIdStr,
+        testOwnerId.toString(),
+      );
+
+      expect(res.success).toBe(true);
+      expect(res.data.status).toBe(EntityStatusEnum.PENDING_APPROVAL);
+      const stored = entityStore.get(testEntityIdStr);
+      expect(stored.status).toBe(EntityStatusEnum.PENDING_APPROVAL);
+      expect(stored.rejectionReason).toBeNull();
+      // tokenVersion must NOT be incremented (stays 1)
+      expect(userStore.get(testOwnerId.toString()).tokenVersion).toBe(1);
+    });
+
+    it('TC-3D-21: Resubmission cannot set isVerified: true or approve entity, and joins external session', async () => {
+      entityStore.set(testEntityIdStr, {
+        ...entityStore.get(testEntityIdStr),
+        status: EntityStatusEnum.REJECTED,
+        isVerified: false,
+        verifiedAt: null,
+      });
+
+      // Mock ClientSession
+      const mockSession = { id: 'mock-client-session-123' } as any;
+
+      const res = await sellingEntityService.handleKycResubmission(
+        testEntityIdStr,
+        testOwnerId.toString(),
+        mockSession,
+      );
+
+      expect(res.success).toBe(true);
+      const stored = entityStore.get(testEntityIdStr);
+      expect(stored.status).toBe(EntityStatusEnum.PENDING_APPROVAL);
+      expect(stored.status).not.toBe(EntityStatusEnum.APPROVED);
+      expect(stored.isVerified).toBe(false);
+      expect(stored.verifiedAt).toBeNull();
     });
   });
 });

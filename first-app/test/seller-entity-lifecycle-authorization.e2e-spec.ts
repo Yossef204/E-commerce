@@ -44,7 +44,6 @@ import { CACHE_SERVICE } from '../src/shared/cache/interfaces/cache-service.inte
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { MAILER_SERVICE } from '../src/shared/mailer/interfaces/mailer.interface';
 import { PaymentContext } from '../src/shared/payment/context/payment.context';
-import { CheckoutSagaService } from '../src/shared/payment/saga/checkout.saga';
 import { SellingEntityFactory } from '../src/modules/selling-entity/factory/selling-entity.factory';
 import { getConnectionToken } from '@nestjs/mongoose';
 
@@ -395,10 +394,6 @@ describe('Merchant Authorization and Entity Lifecycle Guarding (E2E Integration 
       getAvailablePaymentMethods: jest.fn().mockReturnValue(['COD', 'STRIPE', 'PAYMOB']),
     };
 
-    const checkoutSagaMock = {
-      execute: jest.fn().mockResolvedValue({ success: true }),
-    };
-
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         AuthService,
@@ -461,7 +456,6 @@ describe('Merchant Authorization and Entity Lifecycle Guarding (E2E Integration 
         { provide: PayoutRepo, useValue: payoutRepoMock },
         { provide: CustomerRepo, useValue: customerRepoMock },
         { provide: PaymentContext, useValue: paymentContextMock },
-        { provide: CheckoutSagaService, useValue: checkoutSagaMock },
         { provide: getConnectionToken(), useValue: connectionMock },
       ],
     }).compile();

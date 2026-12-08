@@ -34,6 +34,40 @@ export const authService = {
     const response = await apiClient.post('/auth/verify-otp', data);
     return response.data;
   },
+
+  async forgotPassword(email: string) {
+    const response = await apiClient.post('/auth/forgot-password', {
+      email: email.trim(),
+    });
+    return response.data;
+  },
+
+  async verifyResetOtp(email: string, otp: string) {
+    const response = await apiClient.post('/auth/verify-reset-otp', {
+      email: email.trim(),
+      otp: otp.trim(),
+    });
+    return response.data;
+  },
+
+  async resetPassword(payload: { newPassword: string; resetToken: string }) {
+    const token = payload.resetToken?.trim();
+    const response = await apiClient.post(
+      '/auth/reset-password',
+      {
+        newPassword: payload.newPassword,
+        resetToken: token,
+      },
+      {
+        headers: token
+          ? {
+              Authorization: `Bearer ${token}`,
+            }
+          : undefined,
+      },
+    );
+    return response.data;
+  },
 };
 
 export const registerSeller = authService.registerSeller;

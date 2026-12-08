@@ -65,7 +65,18 @@ export class DuplicateCaptureRefundService {
       `[DUPLICATE CAPTURE EVENT] Received duplicate capture for Payment ${payload.paymentId}, Duplicate Txn: ${payload.duplicateTransactionId}, Original Txn: ${payload.originalTransactionId}`,
     );
 
-    return this.executeRefundForDuplicate(payload);
+    const result = await this.executeRefundForDuplicate(payload);
+    if (
+      !result.success &&
+      (result.status === 'CLAIM_LOCKED' ||
+        result.status === 'REFUND_FAILED' ||
+        result.status === 'RECONCILIATION_REQUIRED')
+    ) {
+      throw new Error(
+        `Duplicate capture refund deferred (${result.status}): ${result.errorMessage || payload.duplicateTransactionId}`,
+      );
+    }
+    return result;
   }
 
   /**
@@ -371,8 +382,8 @@ export class DuplicateCaptureRefundService {
       };
     }
 
-    // Idempotency check: If already refunded, exit immediately
-    if (existingEntry.refundStatus === 'REFUNDED') {
+    // Idempotency check: If already refunded or voided, exit immediately
+    if (existingEntry.refundStatus === 'REFUNDED' || existingEntry.refundStatus === 'VOIDED') {
       this.logger.log(
         `[DUPLICATE REFUND IDEMPOTENT] Transaction ${duplicateTransactionId} was already successfully refunded (Refund ID: ${existingEntry.providerRefundId}).`,
       );
@@ -510,8 +521,8 @@ export class DuplicateCaptureRefundService {
           };
         }
 
-        // Case 1: Already refunded
-        if (refreshedEntry.refundStatus === 'REFUNDED') {
+        // Case 1: Already refunded or voided
+        if (refreshedEntry.refundStatus === 'REFUNDED' || refreshedEntry.refundStatus === 'VOIDED') {
           return {
             success: true,
             status: 'ALREADY_REFUNDED',
@@ -1545,6 +1556,50 @@ export class DuplicateCaptureRefundService {
         if (['REFUND_PENDING', 'REFUND_FAILED', 'RECONCILIATION_REQUIRED', 'DISPATCHING'].includes(dc.refundStatus)) {
           checked++;
           try {
+            // Inquiry BEFORE any external refund resend (PAY-07)
+            if (this.paymobProvider?.getTransaction) {
+              const remoteTxn = await this.paymobProvider.getTransaction(dc.providerTransactionId);
+              if (!remoteTxn) {
+                unresolved++;
+                continue;
+              }
+              if (remoteTxn.is_refunded === true || remoteTxn.is_voided === true) {
+                const validation = this.validateProviderInquiry(
+                  remoteTxn,
+                  dc.providerTransactionId,
+                  dc.amountCents,
+                  dc.currency,
+                );
+                if (!validation.isValid) {
+                  unresolved++;
+                  continue;
+                }
+                const terminalStatus = remoteTxn.is_refunded === true ? 'REFUNDED' : 'VOIDED';
+                if (this.paymentRepo.model?.updateOne) {
+                  await this.paymentRepo.model.updateOne(
+                    {
+                      _id: payment._id,
+                      'duplicateCaptures.providerTransactionId': dc.providerTransactionId,
+                      'duplicateCaptures.refundStatus': dc.refundStatus,
+                    },
+                    {
+                      $set: {
+                        'duplicateCaptures.$.refundStatus': terminalStatus,
+                        'duplicateCaptures.$.refundedAt': new Date(),
+                        'duplicateCaptures.$.claimOwner': null,
+                        'duplicateCaptures.$.claimExpiresAt': null,
+                      },
+                    },
+                  );
+                }
+                reconciled++;
+                continue;
+              }
+              if (remoteTxn.success !== true) {
+                unresolved++;
+                continue;
+              }
+            }
             const res = await this.executeRefundForDuplicate({
               paymentId: payment._id.toString(),
               duplicateTransactionId: dc.providerTransactionId,
@@ -1586,17 +1641,27 @@ export class DuplicateCaptureRefundService {
       paymentId: p._id.toString(),
       mainOrderId: p.mainOrderId?.toString(),
       originalTransactionId: p.providerTransactionId || p.transactionId,
-      unresolvedDuplicates: (p.duplicateCaptures || []).filter((dc: any) =>
-        [
-          'REQUIRES_REFUND',
-          'CLAIMED',
-          'DISPATCHING',
-          'REFUND_PENDING',
-          'REFUND_FAILED',
-          'MANUAL_REVIEW_REQUIRED',
-          'RECONCILIATION_REQUIRED',
-        ].includes(dc.refundStatus),
-      ),
+      unresolvedDuplicates: (p.duplicateCaptures || [])
+        .filter((dc: any) =>
+          [
+            'REQUIRES_REFUND',
+            'CLAIMED',
+            'DISPATCHING',
+            'REFUND_PENDING',
+            'REFUND_FAILED',
+            'MANUAL_REVIEW_REQUIRED',
+            'RECONCILIATION_REQUIRED',
+          ].includes(dc.refundStatus),
+        )
+        .map((dc: any) => ({
+          providerTransactionId: dc.providerTransactionId,
+          amountCents: dc.amountCents,
+          currency: dc.currency,
+          refundStatus: dc.refundStatus,
+          capturedAt: dc.capturedAt,
+          refundAttempts: dc.refundAttempts,
+          lastError: dc.lastError ? String(dc.lastError).slice(0, 200) : undefined,
+        })),
     }));
   }
 }

@@ -201,6 +201,10 @@ export interface CompanyDashboardOverviewData {
     totalSales: number;
     ordersCount: number;
     avgOrderValue: number;
+    pendingSales?: number;
+    grossCommittedSales?: number;
+    deliveredSales?: number;
+    cancelledSales?: number;
     currency: string;
   };
   ordersRequiringAction: {

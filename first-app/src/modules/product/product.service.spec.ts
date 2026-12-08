@@ -5,7 +5,7 @@ import {
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
-import { getModelToken } from '@nestjs/mongoose';
+import { getConnectionToken, getModelToken } from '@nestjs/mongoose';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Types } from 'mongoose';
 
@@ -35,6 +35,7 @@ describe('ProductService', () => {
   let brandRepo: any;
   let categoryRepo: any;
   let eventEmitter: any;
+  let mockConnection: any;
 
   const mockSellerUserId = new Types.ObjectId('650000000000000000000010');
   const mockSellerEntityId = new Types.ObjectId('650000000000000000000020');
@@ -131,6 +132,7 @@ describe('ProductService', () => {
       reserveStockAtomic: jest.fn().mockResolvedValue(true),
       releaseStockAtomic: jest.fn().mockResolvedValue({ modifiedCount: 1 }),
       commitStockAtomic: jest.fn().mockResolvedValue({ modifiedCount: 1 }),
+      findByProductIds: jest.fn().mockResolvedValue([]),
     };
 
     sellingEntityRepo = {
@@ -155,6 +157,12 @@ describe('ProductService', () => {
       emit: jest.fn(),
     };
 
+    mockConnection = {
+      readyState: 1,
+      startSession: jest.fn(),
+      getClient: jest.fn().mockReturnValue(undefined),
+    };
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         ProductService,
@@ -166,6 +174,7 @@ describe('ProductService', () => {
         { provide: BrandRepo, useValue: brandRepo },
         { provide: CategoryRepo, useValue: categoryRepo },
         { provide: EventEmitter2, useValue: eventEmitter },
+        { provide: getConnectionToken(), useValue: mockConnection },
         { provide: getModelToken(Product.name), useValue: {} },
         { provide: getModelToken(Inventory.name), useValue: {} },
         { provide: getModelToken(Category.name), useValue: {} },
@@ -270,7 +279,23 @@ describe('ProductService', () => {
       expect(productRepo.create).not.toHaveBeenCalled();
     });
 
-    it('should roll back product and inventories if inventory creation throws', async () => {
+    it('should roll back product and inventories via transaction abort if inventory creation throws', async () => {
+      const mockSession = {
+        startTransaction: jest.fn(),
+        commitTransaction: jest.fn(),
+        abortTransaction: jest.fn().mockResolvedValue(undefined),
+        endSession: jest.fn().mockResolvedValue(undefined),
+        inTransaction: jest.fn().mockReturnValue(true),
+      };
+      mockConnection.getClient.mockReturnValue({
+        topology: {
+          description: {
+            type: 'ReplicaSetWithPrimary',
+          },
+        },
+      });
+      mockConnection.startSession.mockResolvedValueOnce(mockSession);
+
       sellingEntityRepo.getOne.mockResolvedValue(mockSellingEntity);
       categoryRepo.getOne.mockResolvedValue(mockCategory);
       brandRepo.getOne.mockResolvedValue(mockBrand);
@@ -291,12 +316,26 @@ describe('ProductService', () => {
         service.createProduct(mockSellerUser, dto),
       ).rejects.toThrow('Mongo connection error');
 
-      expect(inventoryRepo.deleteMany).toHaveBeenCalledWith({
-        productId: mockProductId,
-      });
-      expect(productRepo.deleteOne).toHaveBeenCalledWith({
-        _id: mockProductId,
-      });
+      expect(mockConnection.startSession).toHaveBeenCalledTimes(1);
+      expect(mockSession.startTransaction).toHaveBeenCalledTimes(1);
+      expect(productRepo.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: 'Alpha Wireless Earbuds',
+        }),
+        expect.objectContaining({ session: mockSession }),
+      );
+      expect(inventoryRepo.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          productId: mockProductId,
+          sku: 'ROLLBACK-SKU-1',
+        }),
+        expect.objectContaining({ session: mockSession }),
+      );
+      expect(mockSession.abortTransaction).toHaveBeenCalledTimes(1);
+      expect(mockSession.commitTransaction).not.toHaveBeenCalled();
+      expect(mockSession.endSession).toHaveBeenCalledTimes(1);
+      expect(inventoryRepo.deleteMany).not.toHaveBeenCalled();
+      expect(productRepo.deleteOne).not.toHaveBeenCalled();
     });
 
     it('should reject if seller attempts to create product with different sellingEntityId', async () => {
@@ -483,6 +522,14 @@ describe('ProductService', () => {
     const linkedProduct = {
       _id: mockProductId,
       sellingEntityId: mockSellerEntityId,
+      variants: [
+        {
+          _id: new Types.ObjectId(),
+          sku: 'EAR-BLK-01',
+          price: 100,
+          isActive: true,
+        },
+      ],
     };
 
     it('should update stock for a specific SKU/variant successfully with ADD operation atomically', async () => {

@@ -5,6 +5,7 @@ import {
   ForbiddenException,
   Inject,
   Injectable,
+  InternalServerErrorException,
   Logger,
   NotFoundException,
   Optional,
@@ -60,6 +61,8 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 import { OrderPlacedEvent } from '../../common/events/order-placed.event';
 import { AuditLogEvent } from '../../common/events/audit-log.event';
 import { AuditActionEnum } from '../../common/enums/audit-action.enum';
+import { AuditService, CanonicalTenantContext } from '../audit/audit.service';
+import { ORDER_AUDIT_EVENTS, OrderAuditEvent } from './events/order-audit.event';
 import {
   OrderCreatedEvent,
   OrderStatusUpdatedEvent,
@@ -72,6 +75,9 @@ import { runSafeTransaction } from '../../common/utils/transaction.util';
 import { MailService } from '../../shared/mailer/mail.service';
 import * as crypto from 'crypto';
 import { REDIS_CLIENT } from '../../shared/cache/custom-cache.module';
+import { MerchantEligibilityService } from '../selling-entity/merchant-eligibility.service';
+import { CheckoutIdempotencyService } from '../idempotency/checkout-idempotency.service';
+import { IdempotencyRecordRepo } from '../../models/idempotency/idempotency-record.repository';
 
 @Injectable()
 export class OrderService {
@@ -101,7 +107,51 @@ export class OrderService {
     @Optional() private readonly mailServiceInstance?: MailService,
     @Optional() private readonly paymentOutboxRepo?: PaymentOutboxRepo,
     @Optional() @Inject(REDIS_CLIENT) private readonly redisClient?: any,
+    @Optional() private readonly merchantEligibilityService?: MerchantEligibilityService,
+    @Optional() private readonly checkoutIdempotencyService?: CheckoutIdempotencyService,
+    @Optional() private readonly idempotencyRecordRepo?: IdempotencyRecordRepo,
+    @Optional() private readonly auditService?: AuditService,
   ) {}
+
+  private buildOrderAuditTenantContext(
+    sellerIds: (string | Types.ObjectId)[],
+  ): CanonicalTenantContext {
+    const normalized = Array.from(
+      new Set(
+        (sellerIds || [])
+          .filter((id) => Boolean(id) && Types.ObjectId.isValid(id.toString()))
+          .map((id) => new Types.ObjectId(id.toString()).toHexString().toLowerCase()),
+      ),
+    ).sort();
+
+    if (normalized.length === 0) {
+      throw new InternalServerErrorException(
+        'Cannot establish trusted tenant context for MainOrder audit: no valid seller IDs.',
+      );
+    }
+    if (normalized.length === 1) {
+      return {
+        scope: 'SELLING_ENTITY',
+        sellingEntityId: new Types.ObjectId(normalized[0]),
+        canonicalKey: `SE:${normalized[0]}`,
+      };
+    }
+    return {
+      scope: 'CROSS_TENANT',
+      sellingEntityIds: normalized.map((h) => new Types.ObjectId(h)),
+      canonicalKey: `CT:${normalized.join(',')}`,
+    };
+  }
+
+  private getEligibilityService(): MerchantEligibilityService | undefined {
+    if (this.merchantEligibilityService) {
+      return this.merchantEligibilityService;
+    }
+    if (this.sellingEntityRepo?.model) {
+      return new MerchantEligibilityService(this.sellingEntityRepo);
+    }
+    return undefined;
+  }
 
   /**
    * Safe lock acquisition for COD OTP verification.
@@ -326,6 +376,76 @@ export class OrderService {
   }
 
   /**
+   * Atomically transitions unconfirmed ledger entries to CANCELLED upon order cancellation.
+   * Scoped by orderId, entityOrderId, sellingEntityId, and exact payment method / status predicates.
+   */
+  private async cancelOrderLedgerEntriesAtomic(
+    mainOrder: any,
+    entityOrders: any[],
+    ...passOptions: any[]
+  ): Promise<void> {
+    if (!this.ledgerRepo?.model) return;
+
+    for (const eo of entityOrders) {
+      // 1. COD commission entries: HELD_ESCROW -> CANCELLED
+      await this.ledgerRepo.model.updateMany(
+        {
+          orderId: mainOrder._id,
+          entityOrderId: eo._id,
+          sellingEntityId: eo.sellingEntityId,
+          entryType: LedgerMovementTypeEnum.PLATFORM_FEE_DEBIT,
+          paymentMethod: PaymentMethodEnum.COD,
+          status: LedgerEntryStatusEnum.HELD_ESCROW,
+        },
+        {
+          $set: {
+            status: LedgerEntryStatusEnum.CANCELLED,
+            description: `إلغاء عمولة المنصة المعلقة لإلغاء طلب الدفع عند الاستلام #${mainOrder.orderNumber || eo._id}`,
+          },
+        },
+        ...passOptions,
+      );
+
+      // 2. Online unconfirmed escrow holds: HELD_ESCROW -> CANCELLED
+      await this.ledgerRepo.model.updateMany(
+        {
+          orderId: mainOrder._id,
+          entityOrderId: eo._id,
+          sellingEntityId: eo.sellingEntityId,
+          entryType: LedgerMovementTypeEnum.ORDER_CREDIT,
+          status: LedgerEntryStatusEnum.HELD_ESCROW,
+        },
+        {
+          $set: {
+            status: LedgerEntryStatusEnum.CANCELLED,
+            description: `إلغاء حجز الضمان لإلغاء الطلب غير المؤكد #${mainOrder.orderNumber || eo._id}`,
+          },
+        },
+        ...passOptions,
+      );
+
+      // 3. Online unconfirmed commission: SETTLED -> CANCELLED (only for unconfirmed/unpaid orders)
+      await this.ledgerRepo.model.updateMany(
+        {
+          orderId: mainOrder._id,
+          entityOrderId: eo._id,
+          sellingEntityId: eo.sellingEntityId,
+          entryType: LedgerMovementTypeEnum.PLATFORM_FEE_DEBIT,
+          status: LedgerEntryStatusEnum.SETTLED,
+          paymentMethod: { $ne: PaymentMethodEnum.COD },
+        },
+        {
+          $set: {
+            status: LedgerEntryStatusEnum.CANCELLED,
+            description: `إلغاء استحقاق عمولة المنصة لإلغاء الطلب الإلكتروني غير المؤكد #${mainOrder.orderNumber || eo._id}`,
+          },
+        },
+        ...passOptions,
+      );
+    }
+  }
+
+  /**
    * Transactionally cancels order and releases stock reservations if COD OTP persistence fails after checkout.
    * Atomic, ownership-aware, and fails closed with durable outbox recovery.
    */
@@ -441,6 +561,13 @@ export class OrderService {
               ...passOptions,
             );
           }
+
+          // 5. Atomically transition unconfirmed ledger entries to CANCELLED
+          await this.cancelOrderLedgerEntriesAtomic(
+            mainOrder,
+            entityOrders,
+            ...passOptions,
+          );
         },
         this.logger,
       );
@@ -638,6 +765,13 @@ export class OrderService {
             ...passOptions,
           );
         }
+
+        // Atomically transition unconfirmed ledger entries to CANCELLED
+        await this.cancelOrderLedgerEntriesAtomic(
+          mainOrder,
+          entityOrders,
+          ...passOptions,
+        );
       },
       this.logger,
     );
@@ -734,6 +868,100 @@ export class OrderService {
     const rawIdempotencyKey = (checkoutDto.idempotencyKey || '').trim();
     if (!rawIdempotencyKey) {
       throw new BadRequestException('idempotencyKey is required');
+    }
+
+    // Stage A: Durable Pre-Transaction Idempotency Claim & Fingerprint Validation
+    let activeClaim: {
+      recordId: Types.ObjectId;
+      fencingToken: number;
+      leaseOwnerToken: string;
+    } | null = null;
+
+    if (this.checkoutIdempotencyService && this.idempotencyRecordRepo) {
+      const fingerprint = this.checkoutIdempotencyService.computeCanonicalFingerprint({
+        customerId: customerIdStr,
+        operationType: 'CHECKOUT',
+        items: checkoutDto.items || [],
+        shippingAddress: checkoutDto.shippingAddress || '',
+        couponCode: (checkoutDto as any).couponCode || null,
+        paymentMethod: (checkoutDto as any).paymentMethod || null,
+        currency: 'EGP',
+      });
+
+      const claimResolution = await this.checkoutIdempotencyService.acquireOrResolveClaim(
+        customerId,
+        rawIdempotencyKey,
+        fingerprint,
+        'CHECKOUT',
+      );
+
+      if (claimResolution.action === 'REPLAY') {
+        if (claimResolution.record.responsePayload) {
+          return {
+            ...claimResolution.record.responsePayload,
+            isReplay: true,
+          };
+        }
+        const existingOrder = await this.mainOrderRepo.getOne({
+          customerId,
+          idempotencyKey: rawIdempotencyKey,
+        });
+        if (existingOrder) {
+          const entityOrders = await this.entityOrderRepo.getAll({
+            mainOrderId: existingOrder._id,
+          });
+          return {
+            success: true,
+            message: 'Order already processed (Idempotency matched)',
+            mainOrder: existingOrder,
+            masterOrder: existingOrder,
+            entityOrders,
+            isReplay: true,
+          };
+        }
+      } else if (claimResolution.action === 'IN_PROGRESS') {
+        throw new ConflictException({
+          errorCode: 'IDEMPOTENT_OPERATION_IN_PROGRESS',
+          message: 'Checkout is currently being processed. Please wait.',
+          retryAfterSeconds: 3,
+        });
+      } else if (claimResolution.action === 'UNKNOWN_COMMIT') {
+        const existingOrder = await this.mainOrderRepo.getOne({
+          customerId,
+          idempotencyKey: rawIdempotencyKey,
+        });
+        if (existingOrder) {
+          const entityOrders = await this.entityOrderRepo.getAll({
+            mainOrderId: existingOrder._id,
+          });
+          const replayBody = {
+            success: true,
+            message: 'Order recovered from committed transaction',
+            mainOrder: existingOrder,
+            masterOrder: existingOrder,
+            entityOrders,
+          };
+          await this.idempotencyRecordRepo.markCompleted(
+            claimResolution.record._id,
+            claimResolution.record.fencingToken,
+            claimResolution.record.leaseOwnerToken,
+            existingOrder._id,
+            201,
+            replayBody,
+          );
+          return { ...replayBody, isReplay: true };
+        }
+        throw new ConflictException({
+          errorCode: 'IDEMPOTENCY_COMMIT_UNKNOWN',
+          message: 'Previous checkout commit outcome is being reconciled. Please retry shortly.',
+        });
+      } else if (claimResolution.action === 'EXECUTE') {
+        activeClaim = {
+          recordId: claimResolution.record._id,
+          fencingToken: claimResolution.fencingToken!,
+          leaseOwnerToken: claimResolution.leaseOwnerToken!,
+        };
+      }
     }
 
     const existingOrder = await this.mainOrderRepo.getOne({
@@ -954,6 +1182,38 @@ export class OrderService {
       createdResult = await runSafeTransaction(this.connection, async (session) => {
         const options = session ? { session } : undefined;
         const passOptions = session ? [{ session }] : [];
+
+        // Step 0: [Group 3D-B3] Authoritative MongoDB Merchant Eligibility Validation
+        if (activeClaim && this.idempotencyRecordRepo) {
+          const fencedOk = await this.idempotencyRecordRepo.touchFencedClaimInTransaction(
+            activeClaim.recordId,
+            activeClaim.fencingToken,
+            activeClaim.leaseOwnerToken,
+            mainOrderId,
+            session,
+          );
+          if (!fencedOk) {
+            throw new ConflictException({
+              errorCode: 'FENCING_VIOLATION',
+              message: 'Stale worker: idempotency lease was superseded.',
+            });
+          }
+        }
+        const merchantIds: (string | Types.ObjectId)[] = [];
+        for (const item of resolvedItems) {
+          if (
+            !item.sellingEntityId ||
+            !Types.ObjectId.isValid(item.sellingEntityId.toString())
+          ) {
+            throw new BadRequestException('معرف متجر البائع غير صالح أو مفقود');
+          }
+          merchantIds.push(item.sellingEntityId);
+        }
+
+        const eligibilityService = this.getEligibilityService();
+        if (eligibilityService) {
+          await eligibilityService.assertEntitiesEligible(merchantIds, session);
+        }
 
         // 1. [C1] Atomic Stock Reservations inside transaction session
         for (const item of resolvedItems) {
@@ -1223,6 +1483,17 @@ export class OrderService {
           );
         }
 
+        // 7. Atomic Coupon Usage Record inside transaction session
+        if (appliedCoupon && totalDiscountAmount > 0 && this.couponService) {
+          await this.couponService.recordCouponUsage(
+            appliedCoupon._id,
+            customerId,
+            createdMainOrder._id,
+            totalDiscountAmount,
+            options,
+          );
+        }
+
         return {
           createdMainOrder,
           createdEntityOrders,
@@ -1230,7 +1501,43 @@ export class OrderService {
           createdPaymentAttempt,
         };
       }, this.logger);
+
+      // Stage C: Durable Completion Recording
+      if (activeClaim && this.idempotencyRecordRepo) {
+        await this.idempotencyRecordRepo.markCompleted(
+          activeClaim.recordId,
+          activeClaim.fencingToken,
+          activeClaim.leaseOwnerToken,
+          createdResult.createdMainOrder._id,
+          201,
+          {
+            success: true,
+            message: 'Order placed successfully',
+            mainOrder: createdResult.createdMainOrder,
+            masterOrder: createdResult.createdMainOrder,
+            entityOrders: createdResult.createdEntityOrders,
+          },
+        );
+      }
     } catch (txError: any) {
+      if (activeClaim && this.idempotencyRecordRepo) {
+        const isUnknownCommit =
+          typeof txError?.hasErrorLabel === 'function' &&
+          txError.hasErrorLabel('UnknownTransactionCommitResult');
+        if (isUnknownCommit) {
+          await this.idempotencyRecordRepo.markUnknownCommit(
+            activeClaim.recordId,
+            activeClaim.fencingToken,
+            activeClaim.leaseOwnerToken,
+          );
+        } else if (txError?.response?.errorCode !== 'FENCING_VIOLATION') {
+          await this.idempotencyRecordRepo.markFailedRetryable(
+            activeClaim.recordId,
+            activeClaim.fencingToken,
+            activeClaim.leaseOwnerToken,
+          );
+        }
+      }
       // Handle race condition duplicate key error (E11000) for idempotencyKey
       if (txError?.code === 11000 || txError?.message?.includes('E11000')) {
         const matchedOrder = await this.mainOrderRepo.getOne({
@@ -1251,25 +1558,58 @@ export class OrderService {
         }
       }
 
-      throw txError;
-    }
+      // Handle transient concurrency write conflicts exhausted retries
+      const isTransientConflict =
+        (typeof txError?.hasErrorLabel === 'function' &&
+          txError.hasErrorLabel('TransientTransactionError')) ||
+        txError?.code === 112 ||
+        txError?.codeName === 'WriteConflict';
 
-    // Atomic Coupon Usage Record
-    if (appliedCoupon && totalDiscountAmount > 0) {
-      await this.couponService.recordCouponUsage(
-        appliedCoupon._id,
-        customerId,
-        createdResult.createdMainOrder._id,
-        totalDiscountAmount,
-      );
+      if (isTransientConflict) {
+        throw new ServiceUnavailableException(
+          'النظام مشغول حالياً بسبب ضغط الطلبات المتزامنة. يرجى إعادة المحاولة.',
+        );
+      }
+
+      throw txError;
     }
 
     const sellerEntityIds = createdResult.createdEntityOrders.map((eo) =>
       eo.sellingEntityId.toString(),
     );
 
-    // If COD, initiate OTP verification gate and defer seller notification
+    // If COD, emit audit event immediately after commit, then initiate OTP verification gate
     if (isCOD) {
+      const sortedSellers = Array.from(
+        new Set(
+          (sellerEntityIds || [])
+            .filter((id) => Boolean(id) && Types.ObjectId.isValid(id.toString()))
+            .map((id) => new Types.ObjectId(id.toString()).toHexString().toLowerCase()),
+        ),
+      ).sort();
+
+      this.eventEmitter.emit(
+        ORDER_AUDIT_EVENTS.ORDER_CREATED,
+        new OrderAuditEvent({
+          eventId: `order_created_${createdResult.createdMainOrder._id.toString()}`,
+          eventName: ORDER_AUDIT_EVENTS.ORDER_CREATED,
+          action: AuditActionEnum.STATUS_CHANGE,
+          mainOrderId: createdResult.createdMainOrder._id.toString(),
+          entityOrderIds: (createdResult.createdEntityOrders || []).map((eo: any) =>
+            eo._id.toString(),
+          ),
+          committedStatus: MainOrderStatusEnum.PENDING_COD_VERIFICATION,
+          actorId: customerIdStr,
+          actorType: 'USER',
+          sellerIds: sortedSellers,
+          idempotencyKey: `order_created_${createdResult.createdMainOrder._id.toString()}`,
+          timestamp: new Date().toISOString(),
+          metadata: {
+            note: 'COD order placed, waiting for OTP verification',
+          },
+        }),
+      );
+
       const otp = crypto.randomInt(100000, 1000000).toString();
       try {
         await this.storeCodOtpStrict(
@@ -1341,21 +1681,6 @@ export class OrderService {
 
       this.logger.log(
         `[COD OTP GATE] Generated OTP for order #${createdResult.createdMainOrder.orderNumber} (Email: ${customerEmail})`,
-      );
-
-      this.eventEmitter.emit(
-        'audit.log',
-        new AuditLogEvent(
-          customerIdStr,
-          AuditActionEnum.STATUS_CHANGE,
-          'MainOrder',
-          createdResult.createdMainOrder._id.toString(),
-          undefined,
-          {
-            status: MainOrderStatusEnum.PENDING_COD_VERIFICATION,
-            note: 'COD order placed, waiting for OTP verification',
-          },
-        ),
       );
 
       return {
@@ -1457,6 +1782,17 @@ export class OrderService {
 
     let finalPaymentStatus = PaymentStatusEnum.PENDING;
     const paymentTransactionId = paymentResult.transactionId || '';
+
+    // Current non-Paymob strategies return local/simulated CAPTURED results.
+    // They may support local development, but cannot authorize financial capture in production.
+    if (
+      paymentResult.status === 'CAPTURED' &&
+      process.env.NODE_ENV === 'production'
+    ) {
+      throw new ServiceUnavailableException(
+        'Synchronous payment confirmation is unavailable for this provider.',
+      );
+    }
 
     // If strategy captured payment immediately (e.g., synchronous gateway, instant capture in tests):
     if (paymentResult.status === 'CAPTURED') {
@@ -1595,21 +1931,36 @@ export class OrderService {
       ),
     );
 
+    const sortedConfirmedSellers = Array.from(
+      new Set(
+        (sellerEntityIds || [])
+          .filter((id) => Boolean(id) && Types.ObjectId.isValid(id.toString()))
+          .map((id) => new Types.ObjectId(id.toString()).toHexString().toLowerCase()),
+      ),
+    ).sort();
+
     this.eventEmitter.emit(
-      'audit.log',
-      new AuditLogEvent(
-        customerIdStr,
-        AuditActionEnum.STATUS_CHANGE,
-        'MainOrder',
-        createdResult.createdMainOrder._id.toString(),
-        undefined,
-        {
-          status: createdResult.createdMainOrder.status,
+      ORDER_AUDIT_EVENTS.ORDER_CONFIRMED,
+      new OrderAuditEvent({
+        eventId: `order_confirmed_${createdResult.createdMainOrder._id.toString()}`,
+        eventName: ORDER_AUDIT_EVENTS.ORDER_CONFIRMED,
+        action: AuditActionEnum.STATUS_CHANGE,
+        mainOrderId: createdResult.createdMainOrder._id.toString(),
+        entityOrderIds: (createdResult.createdEntityOrders || []).map((eo: any) =>
+          eo._id.toString(),
+        ),
+        committedStatus: createdResult.createdMainOrder.status,
+        actorId: customerIdStr,
+        actorType: 'USER',
+        sellerIds: sortedConfirmedSellers,
+        idempotencyKey: `order_confirmed_${createdResult.createdMainOrder._id.toString()}`,
+        timestamp: new Date().toISOString(),
+        metadata: {
           totalAmount: createdResult.createdMainOrder.totalAmount,
           discountAmount: createdResult.createdMainOrder.discountAmount,
           couponCode: createdResult.createdMainOrder.couponCode,
         },
-      ),
+      }),
     );
 
     return {
@@ -1711,6 +2062,38 @@ export class OrderService {
         mainOrderId: entityOrder.mainOrderId,
       });
       const isCOD = payment?.paymentMethod === PaymentMethodEnum.COD;
+
+      // Fail-closed merchant eligibility guard at the financial release boundary (BUG-3DB-B4-P2)
+      let isMerchantEligible = false;
+      const eligibilityService = this.getEligibilityService();
+      if (eligibilityService && entityOrder.sellingEntityId) {
+        try {
+          await eligibilityService.assertEntityEligible(entityOrder.sellingEntityId);
+          isMerchantEligible = true;
+        } catch (eligibilityErr: any) {
+          isMerchantEligible = false;
+          this.logger.warn(
+            `[FINANCIAL SAFETY] Merchant ${entityOrder.sellingEntityId} is not operationally eligible during delivery of EntityOrder ${entityOrder._id}: ${eligibilityErr.message}. Escrow remains HELD; funds blocked from becoming AVAILABLE.`,
+          );
+        }
+      }
+
+      if (!isMerchantEligible) {
+        // Legitimate delivery status is PRESERVED on EntityOrder, but financial release is blocked.
+        await this.entityOrderRepo.updateOne(
+          { _id: entityOrderId },
+          {
+            $push: {
+              statusHistory: {
+                status: EntityOrderStatusEnum.DELIVERED,
+                updatedAt: new Date(),
+                note: 'تم تسليم الطلب للعميل، ولكن تم تجميد تحرير أموال الضمان لعدم أهلية المتجر (قيد الإيقاف أو المراجعة من الإدارة)',
+              },
+            },
+          },
+        );
+        return updatedEntityOrder;
+      }
 
       if (isCOD) {
         // COD Delivery Flow:
@@ -1978,20 +2361,52 @@ export class OrderService {
         currentUser?.permissions?.includes('order.read_all'));
 
     if (!isSuperAdmin && !isAdminWithOrderRead) {
-      if (currentUserId && currentUserId !== customerIdStr) {
+      if (!currentUserId || currentUserId !== customerIdStr) {
         throw new ForbiddenException(
           'Access denied: You are restricted to querying your own customer orders',
         );
       }
     }
 
-    return this.getMyOrders(currentUserId || customerIdStr, customerIdStr, currentUser);
+    if (!currentUserId) {
+      throw new ForbiddenException('Access denied: Authenticated user required');
+    }
+
+    return this.getMyOrders(currentUserId, customerIdStr, currentUser);
+  }
+
+  async getMerchantOrders(
+    ownerIdStr: string,
+    currentUser?: any,
+    query?: any,
+  ) {
+    if (!ownerIdStr || !Types.ObjectId.isValid(ownerIdStr)) {
+      throw new BadRequestException('Invalid owner ID');
+    }
+    let sellingEntityId = currentUser?.sellingEntityId?.toString();
+    if (!sellingEntityId) {
+      const entity = await this.sellingEntityRepo.getOne({
+        primaryOwnerId: new Types.ObjectId(ownerIdStr),
+      });
+      if (!entity) {
+        throw new NotFoundException('No selling entity found for this merchant');
+      }
+      sellingEntityId = entity._id.toString();
+    }
+    return this.getEntityOrders(ownerIdStr, sellingEntityId, currentUser, query);
   }
 
   async getEntityOrders(
     ownerIdStr: string,
     sellingEntityIdStr: string,
     currentUser?: any,
+    query?: {
+      page?: number | string;
+      limit?: number | string;
+      status?: string;
+      sortBy?: string;
+      sortOrder?: string;
+    },
   ) {
     if (!Types.ObjectId.isValid(sellingEntityIdStr)) {
       throw new BadRequestException('Invalid selling entity ID format');
@@ -2040,10 +2455,46 @@ export class OrderService {
       }
     }
 
-    const entityOrders = await this.entityOrderRepo.getAll({ sellingEntityId });
+    const page = Math.max(1, Number(query?.page) || 1);
+    const limit = Math.min(100, Math.max(1, Number(query?.limit) || 20));
+    const skip = (page - 1) * limit;
+
+    const filter: any = { sellingEntityId };
+    if (query?.status) {
+      const normalizedStatus = query.status.toUpperCase().trim();
+      if (!Object.values(EntityOrderStatusEnum).includes(normalizedStatus as EntityOrderStatusEnum)) {
+        throw new BadRequestException('Invalid entity order status filter');
+      }
+      filter.status = normalizedStatus;
+    }
+
+    const allowedSortFields = ['createdAt', 'subtotal', 'status'];
+    const sortBy =
+      query?.sortBy && allowedSortFields.includes(query.sortBy)
+        ? query.sortBy
+        : 'createdAt';
+    const sortDir = query?.sortOrder === 'asc' ? 1 : -1;
+
+    const [entityOrders, total] = await Promise.all([
+      this.entityOrderRepo.model
+        .find(filter)
+        .sort({ [sortBy]: sortDir })
+        .skip(skip)
+        .limit(limit)
+        .lean()
+        .exec(),
+      this.entityOrderRepo.model.countDocuments(filter).exec(),
+    ]);
+
     return {
       success: true,
       data: entityOrders,
+      pagination: {
+        total,
+        page,
+        limit,
+        totalPages: Math.ceil(total / limit) || 1,
+      },
     };
   }
 
@@ -2099,19 +2550,19 @@ export class OrderService {
     }
     const orderId = new Types.ObjectId(orderIdStr);
 
-    const mainOrder = await this.mainOrderRepo.getOne({ _id: orderId });
-    if (!mainOrder) {
-      throw new NotFoundException('الطلب غير موجود');
-    }
-
     const userRole = (currentUser?.role || '').toLowerCase();
     const isAdmin =
       userRole === 'admin' ||
       userRole === 'super_admin' ||
       userRole === RolesEnum.SUPER_ADMIN.toLowerCase();
 
-    if (!isAdmin && mainOrder.customerId.toString() !== customerIdStr.toString()) {
-      throw new ForbiddenException('غير مصرح لك بتأكيد هذا الطلب');
+    const orderQuery: any = isAdmin
+      ? { _id: orderId }
+      : { _id: orderId, customerId: new Types.ObjectId(customerIdStr) };
+
+    const mainOrder = await this.mainOrderRepo.getOne(orderQuery);
+    if (!mainOrder) {
+      throw new NotFoundException('الطلب غير موجود');
     }
 
     // Idempotent early exit if order is already confirmed or paid
@@ -2170,7 +2621,7 @@ export class OrderService {
       }
 
       // 3. OTP verified successfully (status === 1) -> Execute Database Transaction
-      await runSafeTransaction(
+      const txResult = await runSafeTransaction(
         this.connection,
         async (session) => {
           const passOptions = session ? [{ session }] : [];
@@ -2200,6 +2651,115 @@ export class OrderService {
             throw new ConflictException(
               `No entity orders found for order ${mainOrder.orderNumber}`,
             );
+          }
+
+          // Step 1: [Group 3D-B3] Authoritative MongoDB Merchant Eligibility Revalidation
+          const vendorEntityIds: any[] = [];
+          let hasInvalidMerchantRef = false;
+          for (const eo of entityOrders) {
+            if (
+              !eo.sellingEntityId ||
+              !Types.ObjectId.isValid(eo.sellingEntityId.toString())
+            ) {
+              hasInvalidMerchantRef = true;
+              break;
+            }
+            vendorEntityIds.push(eo.sellingEntityId);
+          }
+
+          const eligibilityService = this.getEligibilityService();
+          let allMerchantsEligible = !hasInvalidMerchantRef;
+          let ineligibilityReason = 'معرف متجر البائع غير صالح أو مفقود';
+
+          if (allMerchantsEligible && eligibilityService) {
+            try {
+              await eligibilityService.assertEntitiesEligible(
+                vendorEntityIds,
+                session,
+              );
+            } catch (merchantErr: any) {
+              allMerchantsEligible = false;
+              ineligibilityReason =
+                merchantErr.message || 'متجر البائع غير متاح للشراء';
+            }
+          }
+
+          if (!allMerchantsEligible) {
+            // Cancel the entire affected order and release reserved stock inside the transaction
+            const cancelledMain = await this.mainOrderRepo.updateOne(
+              {
+                _id: mainOrder._id,
+                status: MainOrderStatusEnum.PENDING_COD_VERIFICATION,
+              },
+              { status: MainOrderStatusEnum.CANCELLED },
+              ...passOptions,
+            );
+
+            if (!cancelledMain) {
+              throw new ConflictException(
+                `Failed to cancel main order ${mainOrder.orderNumber}: status is not PENDING_COD_VERIFICATION`,
+              );
+            }
+
+            if (!this.stockReservationRepo || !this.inventoryRepo) {
+              throw new ConflictException(
+                `Stock reservation and inventory repositories are required to cancel order ${mainOrder.orderNumber}`,
+              );
+            }
+
+            const reservations =
+              await this.stockReservationRepo.findActiveByOrderId(
+                mainOrder._id,
+                ...passOptions,
+              );
+
+            for (const res of reservations) {
+              const rel =
+                await this.stockReservationRepo.releaseReservationAtomic(
+                  mainOrder._id,
+                  res.sku,
+                  ...passOptions,
+                );
+              if (!rel) {
+                throw new ConflictException(
+                  `Failed to release reservation for SKU ${res.sku}`,
+                );
+              }
+              const relStock = await this.inventoryRepo.releaseStockAtomic(
+                res.sku,
+                res.quantity,
+                ...passOptions,
+              );
+              if (!relStock) {
+                throw new ConflictException(
+                  `Failed to release stock for SKU ${res.sku}`,
+                );
+              }
+            }
+
+            for (const eo of entityOrders) {
+              await this.entityOrderRepo.updateOne(
+                { _id: eo._id },
+                {
+                  status: EntityOrderStatusEnum.CANCELLED,
+                  $push: {
+                    statusHistory: {
+                      status: EntityOrderStatusEnum.CANCELLED,
+                      updatedAt: new Date(),
+                      note: `تم إلغاء الطلب آلياً لعدم توفر متجر البائع أو إيقافه من قبل الإدارة (${ineligibilityReason})`,
+                    },
+                  },
+                },
+                ...passOptions,
+              );
+            }
+
+            // CRITICAL: DO NOT THROW HERE.
+            // Return result indicating cancellation committed so transaction completes and commits.
+            return {
+              cancelledDueToIneligibleMerchant: true,
+              ineligibilityReason,
+            };
           }
 
           // Build expected item requirements from entity orders
@@ -2310,9 +2870,54 @@ export class OrderService {
               `Failed to transition main order ${mainOrder.orderNumber} to CONFIRMED: status was modified concurrently`,
             );
           }
+
+          return {
+            cancelledDueToIneligibleMerchant: false,
+          };
         },
         this.logger,
       );
+
+      if (txResult?.cancelledDueToIneligibleMerchant) {
+        // Cancellation and stock release have COMMITTED in MongoDB.
+        // Emit audit event immediately before post-commit OTP consumption.
+        const cancelSellers = Array.from(
+          new Set(
+            ((mainOrder as any).entityOrders?.map((eo: any) => eo.sellingEntityId) || [])
+              .filter((id: any) => Boolean(id) && Types.ObjectId.isValid(id.toString()))
+              .map((id: any) => new Types.ObjectId(id.toString()).toHexString().toLowerCase()),
+          ),
+        ).sort() as string[];
+
+        this.eventEmitter.emit(
+          ORDER_AUDIT_EVENTS.ORDER_CANCELLED,
+          new OrderAuditEvent({
+            eventId: `order_cancelled_${mainOrder._id.toString()}`,
+            eventName: ORDER_AUDIT_EVENTS.ORDER_CANCELLED,
+            action: AuditActionEnum.STATUS_CHANGE,
+            mainOrderId: mainOrder._id.toString(),
+            entityOrderIds: ((mainOrder as any).entityOrders || []).map((eo: any) =>
+              eo._id.toString(),
+            ),
+            committedStatus: MainOrderStatusEnum.CANCELLED,
+            actorId: customerIdStr,
+            actorType: 'USER',
+            sellerIds: cancelSellers,
+            idempotencyKey: `order_cancelled_${mainOrder._id.toString()}`,
+            timestamp: new Date().toISOString(),
+            metadata: {
+              note: `COD order cancelled due to ineligible merchant during OTP verification (${txResult.ineligibilityReason})`,
+            },
+          }),
+        );
+
+        // Consume OTP data to prevent reuse
+        await this.consumeOtp(orderIdStr, otpInput.trim());
+
+        throw new BadRequestException(
+          'تعذر تأكيد طلب الدفع عند الاستلام لأن أحد المتاجر المشاركة غير متاح حالياً. تم إلغاء الطلب وتحرير المنتجات المحجوزة.',
+        );
+      }
 
       // 4. On DB Transaction Success: Atomically consume OTP data with ownership verification
       await this.consumeOtp(orderIdStr, otpInput.trim());
@@ -2387,19 +2992,19 @@ export class OrderService {
     }
     const orderId = new Types.ObjectId(orderIdStr);
 
-    const mainOrder = await this.mainOrderRepo.getOne({ _id: orderId });
-    if (!mainOrder) {
-      throw new NotFoundException('الطلب غير موجود');
-    }
-
     const userRole = (currentUser?.role || '').toLowerCase();
     const isAdmin =
       userRole === 'admin' ||
       userRole === 'super_admin' ||
       userRole === RolesEnum.SUPER_ADMIN.toLowerCase();
 
-    if (!isAdmin && mainOrder.customerId.toString() !== customerIdStr.toString()) {
-      throw new ForbiddenException('غير مصرح لك بإعادة إرسال رمز هذا الطلب');
+    const resendOrderQuery: any = isAdmin
+      ? { _id: orderId }
+      : { _id: orderId, customerId: new Types.ObjectId(customerIdStr) };
+
+    const mainOrder = await this.mainOrderRepo.getOne(resendOrderQuery);
+    if (!mainOrder) {
+      throw new NotFoundException('الطلب غير موجود');
     }
 
     if (mainOrder.status !== MainOrderStatusEnum.PENDING_COD_VERIFICATION) {
@@ -2656,6 +3261,13 @@ export class OrderService {
           );
         }
 
+        // Atomically transition unconfirmed ledger entries to CANCELLED
+        await this.cancelOrderLedgerEntriesAtomic(
+          mainOrder,
+          entityOrders,
+          ...passOptions,
+        );
+
         return {
           success: true,
           message: 'Order cancelled successfully',
@@ -2855,6 +3467,13 @@ export class OrderService {
                 ...passOptions,
               );
             }
+
+            // 6. Atomically transition unconfirmed ledger entries to CANCELLED
+            await this.cancelOrderLedgerEntriesAtomic(
+              mainOrder,
+              entityOrders,
+              ...passOptions,
+            );
 
             return { released: releasedForOrder, cancelled: true };
           },

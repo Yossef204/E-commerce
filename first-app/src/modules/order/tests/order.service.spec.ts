@@ -20,6 +20,7 @@ import { PaymentContext } from '../../../shared/payment/context/payment.context'
 import { CouponService } from '../../coupon/coupon.service';
 import { NotificationService } from '../../notification/notification.service';
 import { MailService } from '../../../shared/mailer/mail.service';
+import { MerchantEligibilityService } from '../../selling-entity/merchant-eligibility.service';
 
 import { StockReservationRepo } from '../../../models/inventory/stock-reservation.repository';
 import { PaymentAttemptRepo } from '../../../models/payment/payment-attempt.repository';
@@ -30,6 +31,7 @@ import { MainOrderStatusEnum } from '../../../common/enums/main-order-status.enu
 import { EntityOrderStatusEnum } from '../../../common/enums/entity-order-status.enum';
 import { PaymentMethodEnum } from '../../../common/enums/payment-method.enum';
 import { ProductApprovalStatusEnum } from '../../../common/enums/product-approval-status.enum';
+import { EntityStatusEnum } from '../../../common/enums/entity-status.enum';
 import { EscrowStatusEnum } from '../../../common/enums/escrow-status.enum';
 import { CouponScopeEnum } from '../../../common/enums/coupon-scope.enum';
 import { LedgerMovementTypeEnum } from '../../../models/ledger/ledger-entry.schema';
@@ -200,6 +202,11 @@ describe('OrderService', () => {
       findByProviderOrderId: jest.fn(),
     };
 
+    const mockMerchantEligibilityService = {
+      assertEntityEligible: jest.fn().mockResolvedValue(true),
+      assertEntitiesEligible: jest.fn().mockResolvedValue(true),
+    };
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         OrderService,
@@ -222,6 +229,7 @@ describe('OrderService', () => {
         { provide: CouponService, useValue: couponService },
         { provide: NotificationService, useValue: notificationService },
         { provide: MailService, useValue: mailService },
+        { provide: MerchantEligibilityService, useValue: mockMerchantEligibilityService },
         { provide: getModelToken(MainOrder.name), useValue: {} },
         { provide: getModelToken(EntityOrder.name), useValue: {} },
         { provide: getModelToken(Product.name), useValue: {} },
@@ -436,6 +444,7 @@ describe('OrderService', () => {
         mockCustomerId,
         result.mainOrder._id,
         150,
+        undefined,
       );
     });
   });

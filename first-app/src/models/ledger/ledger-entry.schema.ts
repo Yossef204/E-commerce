@@ -48,6 +48,14 @@ export class LedgerEntry {
   orderId?: Types.ObjectId;
 
   @Prop({
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null,
+    index: true,
+  })
+  actorId?: Types.ObjectId;
+
+  @Prop({
     type: String,
     enum: Object.values(LedgerMovementTypeEnum),
     default: LedgerMovementTypeEnum.ORDER_CREDIT,

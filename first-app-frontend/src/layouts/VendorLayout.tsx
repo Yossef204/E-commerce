@@ -237,13 +237,22 @@ export const VendorLayout: React.FC = () => {
           {(entity?.status === 'PENDING_APPROVAL' || user?.entityStatus === 'PENDING_APPROVAL') && (
             <div className="bg-amber-50 border border-amber-300 text-amber-900 rounded-2xl p-4 flex items-start gap-3 shadow-sm mb-6">
               <Clock className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5 animate-pulse" />
-              <div className="text-xs leading-relaxed">
+              <div className="text-xs leading-relaxed flex-1">
                 <span className="font-bold block text-sm text-amber-950 mb-1">
                   ⚠️ تنبيه: حساب متجرك قيد المراجعة والاعتماد من الإدارة
                 </span>
                 <p className="text-amber-800">
-                  يمكنك تصفح اللوحة وإعداد منتجاتك، وستظهر للجمهور فور التفعيل من قِبل إدارة المنصة.
+                  يمكنك تصفح اللوحة وإعداد منتجاتك، وتوثيق مستنداتك الرسمية لتسريع وتيرة الاعتماد.
                 </p>
+                <div className="mt-2.5">
+                  <Link
+                    to="/vendor/verification"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-lg text-xs transition-colors shadow-sm"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    <span>إكمال ورفع مستندات التوثيق (KYC)</span>
+                  </Link>
+                </div>
               </div>
             </div>
           )}

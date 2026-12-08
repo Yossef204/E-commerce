@@ -3,4 +3,5 @@ export enum EscrowStatusEnum {
   RELEASED = 'RELEASED',
   REFUNDED = 'REFUNDED',
   DISPUTED = 'DISPUTED',
+  SETTLED = 'SETTLED',
 }

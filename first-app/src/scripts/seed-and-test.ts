@@ -203,7 +203,7 @@ async function bootstrap() {
     // -------------------------------------------------------------------------
     console.log('🔹 STEP 5: Processing Payment & Creating Escrow Ledger...');
 
-    const paymentResult = await paymentService.processPayment(
+    await paymentService.processPayment(
       {
         mainOrderId: checkoutResult.mainOrder._id.toString(),
         paymentMethod: PaymentMethodEnum.CREDIT_CARD,
@@ -218,7 +218,7 @@ async function bootstrap() {
     });
 
     console.log(
-      `   ✅ Payment Captured! Transaction ID: ${paymentResult.payment.transactionId}`,
+      '   Payment capture requires authoritative provider confirmation.',
     );
     console.log(`   ✅ Main Order Status: PAID`);
     console.log(

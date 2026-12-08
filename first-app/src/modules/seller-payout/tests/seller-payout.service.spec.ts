@@ -76,7 +76,8 @@ describe('SellerPayoutService', () => {
     };
 
     const mockPayoutRequestModel = {
-      find: jest.fn(),
+      find: jest.fn().mockImplementation(() => createMockQuery([])),
+      findOne: jest.fn(),
       countDocuments: jest.fn(),
       updateOne: jest.fn().mockResolvedValue({ modifiedCount: 1 }),
     };
@@ -90,6 +91,7 @@ describe('SellerPayoutService', () => {
 
     const mockSellingEntityModel = {
       findOne: jest.fn(),
+      findOneAndUpdate: jest.fn().mockResolvedValue({ _id: mockEntityId }),
     };
 
     ledgerRepo = {
@@ -514,6 +516,7 @@ describe('SellerPayoutService', () => {
         availableBalance: 500,
         withdrawnBalance: 0,
         platformDues: 0,
+        reservedBalance: 0,
         currency: 'EGP',
       });
 
@@ -538,6 +541,7 @@ describe('SellerPayoutService', () => {
         availableBalance: 3000,
         withdrawnBalance: 0,
         platformDues: 0,
+        reservedBalance: 0,
         currency: 'EGP',
       });
 
@@ -551,8 +555,7 @@ describe('SellerPayoutService', () => {
         expect.objectContaining({
           entryType: LedgerMovementTypeEnum.PAYOUT_DEBIT,
           amount: 1000,
-          balanceAfter: 2000,
-          status: LedgerEntryStatusEnum.SETTLED,
+          status: LedgerEntryStatusEnum.HELD_ESCROW,
         }),
         expect.anything(),
       );
@@ -613,7 +616,7 @@ describe('SellerPayoutService', () => {
       ).rejects.toThrow(BadRequestException);
     });
 
-    it('should mark payout as PAID and settle ledger entry upon approval', async () => {
+    it('should throw ServiceUnavailableException on approval when no payoutProvider is configured', async () => {
       const mockPendingPayout = {
         _id: mockPayoutId,
         sellingEntityId: mockEntityId,
@@ -622,35 +625,14 @@ describe('SellerPayoutService', () => {
         gatewayReference: 'GW-REF-999',
       };
 
-      payoutRequestRepo.getOne
-        .mockResolvedValueOnce(mockPendingPayout)
-        .mockResolvedValueOnce({
-          ...mockPendingPayout,
-          status: PayoutRequestStatusEnum.COMPLETED,
-        });
+      payoutRequestRepo.getOne.mockResolvedValueOnce(mockPendingPayout);
 
-      const result = await service.processPayout(mockPayoutId, 'APPROVE', 'Bank wire completed');
-
-      expect(result.success).toBe(true);
-      expect(payoutRequestRepo.updateOne).toHaveBeenCalledWith(
-        { _id: mockPayoutId },
-        expect.objectContaining({
-          status: PayoutRequestStatusEnum.COMPLETED,
-          adminNotes: 'Bank wire completed',
-        }),
-      );
-      expect(ledgerRepo.model.updateOne).toHaveBeenCalledWith(
-        {
-          reference: 'GW-REF-999',
-          entryType: LedgerMovementTypeEnum.PAYOUT_DEBIT,
-        },
-        {
-          $set: { status: LedgerEntryStatusEnum.SETTLED },
-        },
-      );
+      await expect(
+        service.processPayout(mockPayoutId, 'APPROVE', 'Bank wire completed'),
+      ).rejects.toThrow(/Payout provider is not configured/);
     });
 
-    it('should mark payout as REJECTED and create REVERSAL_CREDIT ledger entry upon rejection', async () => {
+    it('should mark payout as REJECTED and cancel HELD_ESCROW reservation without creating REV- ORDER_CREDIT upon rejection', async () => {
       const mockPendingPayout = {
         _id: mockPayoutId,
         sellingEntityId: mockEntityId,
@@ -665,25 +647,110 @@ describe('SellerPayoutService', () => {
           ...mockPendingPayout,
           status: PayoutRequestStatusEnum.REJECTED,
         });
+      payoutRequestRepo.model.updateOne = jest
+        .fn()
+        .mockResolvedValueOnce({ matchedCount: 1, modifiedCount: 1 });
+      (ledgerRepo as any).transitionEscrowEntryStatus = jest.fn().mockResolvedValueOnce({
+        matchedCount: 1,
+        modifiedCount: 1,
+        transitioned: true,
+      });
 
       const result = await service.processPayout(mockPayoutId, 'REJECT', 'Incorrect IBAN');
 
       expect(result.success).toBe(true);
-      expect(payoutRequestRepo.updateOne).toHaveBeenCalledWith(
-        { _id: mockPayoutId },
-        expect.objectContaining({
-          status: PayoutRequestStatusEnum.REJECTED,
-          adminNotes: 'Incorrect IBAN',
-        }),
+      expect(payoutRequestRepo.model.updateOne).toHaveBeenCalledWith(
+        { _id: mockPayoutId, status: PayoutRequestStatusEnum.PENDING },
+        {
+          $set: expect.objectContaining({
+            status: PayoutRequestStatusEnum.REJECTED,
+            adminNotes: 'Incorrect IBAN',
+          }),
+        },
+        expect.anything(),
       );
-      expect(ledgerRepo.create).toHaveBeenCalledWith(
-        expect.objectContaining({
-          sellingEntityId: mockEntityId,
-          entryType: LedgerMovementTypeEnum.ORDER_CREDIT,
-          amount: 1500,
-          status: LedgerEntryStatusEnum.AVAILABLE,
-          reference: 'REV-GW-REF-888',
-        }),
+      expect(ledgerRepo.transitionEscrowEntryStatus).toHaveBeenCalledWith(
+        expect.arrayContaining([`PAYOUT-REQ-${mockPayoutId.toString()}`]),
+        LedgerMovementTypeEnum.PAYOUT_DEBIT,
+        LedgerEntryStatusEnum.HELD_ESCROW,
+        LedgerEntryStatusEnum.CANCELLED,
+        {},
+        expect.anything(),
+        mockEntityId,
+      );
+      expect(payoutRequestRepo.getOne).toHaveBeenLastCalledWith(
+        { _id: mockPayoutId },
+        undefined,
+        expect.objectContaining({ session: expect.anything() }),
+      );
+      expect(ledgerRepo.create).not.toHaveBeenCalled();
+    });
+
+    it('WP1.1-01: should forward active transaction session to requestPayout fallback getOne reads', async () => {
+      const origFindOneAndUpdate = sellingEntityRepo.model.findOneAndUpdate;
+      sellingEntityRepo.model.findOneAndUpdate = undefined;
+      sellingEntityRepo.getOne.mockResolvedValueOnce({ _id: mockEntityId, status: 'APPROVED' });
+      payoutMethodRepo.getOne.mockResolvedValueOnce({
+        _id: mockMethodId,
+        sellingEntityId: mockEntityId,
+        type: PayoutMethodTypeEnum.BANK_ACCOUNT,
+        isVerified: true,
+        details: { bankName: 'CIB', iban: 'EG380019000500000000263180002' },
+      });
+      payoutRequestRepo.model.findOne = jest.fn().mockResolvedValue(null);
+      payoutRequestRepo.getOne.mockResolvedValue(null);
+      ledgerRepo.model.aggregate.mockResolvedValueOnce([
+        {
+          availableOrderCredit: 2000,
+          heldEscrowBalance: 0,
+          refundDebit: 0,
+          payoutDebit: 0,
+          payoutReserved: 0,
+          codDues: 0,
+        },
+      ]);
+      payoutRequestRepo.create.mockResolvedValueOnce({ _id: mockPayoutId, amount: 500 });
+
+      await service.requestPayout(mockEntityId, {
+        amount: 500,
+        payoutMethodId: mockMethodId.toString(),
+      });
+
+      expect(sellingEntityRepo.getOne).toHaveBeenCalledWith(
+        { _id: mockEntityId },
+        undefined,
+        expect.objectContaining({ session: expect.anything() }),
+      );
+      expect(payoutRequestRepo.getOne).toHaveBeenCalledWith(
+        expect.objectContaining({ sellingEntityId: mockEntityId }),
+        undefined,
+        expect.objectContaining({ session: expect.anything() }),
+      );
+
+      sellingEntityRepo.model.findOneAndUpdate = origFindOneAndUpdate;
+    });
+
+    it('should propagate database errors in getWalletBalance instead of swallowing them and pass session options', async () => {
+      const mockSession = { inTransaction: () => true } as any;
+      ledgerRepo.model.aggregate.mockResolvedValueOnce([
+        {
+          availableOrderCredit: 1000,
+          heldEscrowBalance: 0,
+          refundDebit: 0,
+          payoutDebit: 0,
+          payoutReserved: 0,
+          codDues: 0,
+        },
+      ]);
+      payoutRequestRepo.getAll.mockRejectedValueOnce(new Error('DB transient error'));
+
+      await expect(service.getWalletBalance(mockEntityId, mockSession)).rejects.toThrow(
+        'DB transient error',
+      );
+      expect(payoutRequestRepo.getAll).toHaveBeenCalledWith(
+        expect.objectContaining({ sellingEntityId: mockEntityId }),
+        undefined,
+        { session: mockSession },
       );
     });
   });

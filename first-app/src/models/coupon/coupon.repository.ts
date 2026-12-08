@@ -15,7 +15,14 @@ export class CouponRepo extends AbstractRepo<TCoupon> {
     options?: any,
   ): Promise<TCoupon | null> {
     return this.updateOne(
-      { _id: couponId },
+      {
+        _id: couponId,
+        $or: [
+          { usageLimit: { $exists: false } },
+          { usageLimit: null },
+          { $expr: { $lt: ['$usedCount', '$usageLimit'] } },
+        ],
+      },
       { $inc: { usedCount: 1 } },
       options,
     );

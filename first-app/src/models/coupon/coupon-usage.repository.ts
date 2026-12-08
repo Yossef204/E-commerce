@@ -15,7 +15,13 @@ export class CouponUsageRepo extends AbstractRepo<TCouponUsage> {
   public async countUserUsages(
     couponId: Types.ObjectId,
     userId: Types.ObjectId,
+    options?: any,
   ): Promise<number> {
-    return this._model.countDocuments({ couponId, userId }).exec();
+    const session = options?.session;
+    const query = this._model.countDocuments({ couponId, userId });
+    if (session) {
+      query.session(session);
+    }
+    return query.exec();
   }
 }

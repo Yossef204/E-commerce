@@ -1,12 +1,6 @@
-import { IsEnum, IsNotEmpty, IsOptional, IsString } from 'class-validator';
-import { ProductApprovalStatusEnum } from '../../../common/enums/product-approval-status.enum';
+import { UpdateProductApprovalDto } from './update-product-approval.dto';
 
-export class UpdateApprovalDto {
-  @IsEnum(ProductApprovalStatusEnum)
-  @IsNotEmpty()
-  approvalStatus: ProductApprovalStatusEnum;
-
-  @IsString()
-  @IsOptional()
-  rejectionReason?: string;
-}
+/**
+ * @deprecated Use `UpdateProductApprovalDto` instead. Retained for backwards compatibility.
+ */
+export { UpdateProductApprovalDto as UpdateApprovalDto };

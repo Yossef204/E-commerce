@@ -4,6 +4,7 @@ import {
   BadRequestException,
   UnauthorizedException,
   ForbiddenException,
+  Optional,
 } from '@nestjs/common';
 import { Types } from 'mongoose';
 import { ProductRepo } from '../../models/product/product.repository';
@@ -15,12 +16,14 @@ import { CategoryType } from './types/category.type';
 import { PaginatedProductsType, ProductType } from './types/product.type';
 import { SortStrategyFactory } from './strategies/sort-strategy';
 import { ProductMapper } from './mappers/product.mapper';
+import { MerchantEligibilityService } from '../selling-entity/merchant-eligibility.service';
 
 @Injectable()
 export class StorefrontService {
   constructor(
     private readonly productRepo: ProductRepo,
     private readonly categoryRepo: CategoryRepo,
+    @Optional() private readonly merchantEligibilityService?: MerchantEligibilityService,
   ) {}
 
   async getStorefrontCategories(): Promise<CategoryType[]> {
@@ -41,6 +44,12 @@ export class StorefrontService {
     const queryFilter: any = {
       approvalStatus: ProductApprovalStatusEnum.APPROVED,
     };
+
+    if (this.merchantEligibilityService) {
+      const eligibleEntityIds =
+        await this.merchantEligibilityService.getEligibleEntityIds();
+      queryFilter.sellingEntityId = { $in: eligibleEntityIds };
+    }
 
     if (filter?.categoryId && Types.ObjectId.isValid(filter.categoryId)) {
       queryFilter.categoryId = new Types.ObjectId(filter.categoryId);
@@ -105,6 +114,20 @@ export class StorefrontService {
 
     if (!product) {
       throw new NotFoundException('المنتج المطلوب غير موجود أو لم يتم اعتماده بعد');
+    }
+
+    if (this.merchantEligibilityService) {
+      if (!product.sellingEntityId) {
+        throw new NotFoundException('المنتج المطلوب غير موجود أو لم يتم اعتماده بعد');
+      }
+      const entityId =
+        (product.sellingEntityId as any)?._id || product.sellingEntityId;
+      const { isEligible } = await this.merchantEligibilityService.validateEntity(
+        entityId,
+      );
+      if (!isEligible) {
+        throw new NotFoundException('المنتج المطلوب غير موجود أو لم يتم اعتماده بعد');
+      }
     }
 
     return ProductMapper.toGraphQL(product);

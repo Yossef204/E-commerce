@@ -16,6 +16,7 @@ export interface IDuplicateCapture {
     | 'DISPATCHING_LOCKED'
     | 'REFUND_PENDING'
     | 'REFUNDED'
+    | 'VOIDED'
     | 'REFUND_FAILED'
     | 'MANUAL_REVIEW_REQUIRED'
     | 'RECONCILIATION_REQUIRED'

@@ -43,7 +43,6 @@ export class PaymentController {
    * Paymob: Initiate Card Payment Session (3-Step Flow)
    * Auth Token -> Order Registration -> Payment Key -> iFrame URL
    */
-  @Public()
   @Post('paymob/initiate')
   @ApiOperation({
     summary: 'Initiate Paymob card payment session',
@@ -59,7 +58,10 @@ export class PaymentController {
     @Request() req?: any,
   ) {
     // SEC-02 & Pre-flight Guard: Reject initiation if order is paid, under manual review, or amount invalid
-    await this.paymentService.validatePaymentInitiation(dto.orderId, dto.amount);
+    await this.paymentService.validatePaymentInitiation(dto.orderId, dto.amount, {
+      user: req?.user,
+      currency: (dto as any).currency,
+    });
 
     const user = req?.user;
     const enrichedDto: InitiatePaymobDto = {
@@ -195,7 +197,7 @@ export class PaymentController {
     @Request() req: any,
   ) {
     const userId = req.user?.id || req.user?.sub || req.body?.userId;
-    return this.paymentService.requestPayout(userId, dto);
+    return this.paymentService.requestPayout(userId, dto, req?.user);
   }
 
   /**
@@ -229,11 +231,14 @@ export class PaymentController {
     if (req?.user) {
       const role = (req.user.role || '').toLowerCase();
       const isSuperAdmin =
-        role === 'admin' ||
         role === 'super_admin' ||
-        role === RolesEnum.SUPER_ADMIN.toLowerCase();
-      if (!isSuperAdmin && req.user.sellingEntityId && req.user.sellingEntityId.toString() !== sellingEntityId) {
-        throw new ForbiddenException('غير مصرح لك باستعراض الملخص المالي لمتجر آخر');
+        role === RolesEnum.SUPER_ADMIN.toLowerCase() ||
+        req.user.isSuperAdmin === true;
+      if (!isSuperAdmin) {
+        const callerEntityId = req.user.sellingEntityId?.toString();
+        if (!callerEntityId || callerEntityId !== sellingEntityId) {
+          throw new ForbiddenException('غير مصرح لك باستعراض الملخص المالي لمتجر آخر');
+        }
       }
     }
     return this.paymentService.getSellerFinancialSummary(sellingEntityId);

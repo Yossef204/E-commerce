@@ -16,6 +16,7 @@ import {
   LedgerMovementTypeEnum,
   LedgerEntryStatusEnum,
 } from '../../models/ledger/ledger-entry.schema';
+import { LedgerEntryTypeEnum } from '../../common/enums/ledger-entry-type.enum';
 import { EscrowStatusEnum } from '../../common/enums/escrow-status.enum';
 import { PayoutRequestStatusEnum } from '../../models/payout/payout-request.schema';
 import { PaymentStatusEnum } from '../../common/enums/payment-status.enum';
@@ -128,17 +129,31 @@ export class AdminDashboardService {
     // ----------------------------------------------------
     // 3. Financial Health
     // ----------------------------------------------------
-    // Total collected commissions from Ledger
+    // Total collected commissions from Ledger (settled only, debits minus reversal credits)
     const [commissionAgg] = await this.ledgerRepo.model.aggregate([
       {
         $match: {
           entryType: LedgerMovementTypeEnum.PLATFORM_FEE_DEBIT,
+          status: LedgerEntryStatusEnum.SETTLED,
         },
       },
       {
         $group: {
           _id: null,
-          totalCollectedCommissions: { $sum: { $abs: '$amount' } },
+          totalCollectedCommissions: {
+            $sum: {
+              $cond: [
+                {
+                  $or: [
+                    { $eq: ['$type', LedgerEntryTypeEnum.CREDIT] },
+                    { $gt: ['$amount', 0] },
+                  ],
+                },
+                { $multiply: [{ $abs: '$amount' }, -1] },
+                { $abs: '$amount' },
+              ],
+            },
+          },
         },
       },
     ]);

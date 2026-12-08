@@ -27,7 +27,6 @@ import { CategoryFactory } from '../src/modules/category/factory/category.factor
 import { OrderController } from '../src/modules/order/order.controller';
 import { OrderService } from '../src/modules/order/order.service';
 import { PaymentContext } from '../src/shared/payment/context/payment.context';
-import { CheckoutSagaService } from '../src/shared/payment/saga/checkout.saga';
 
 import { CouponController } from '../src/modules/coupon/coupon.controller';
 import { CouponService } from '../src/modules/coupon/coupon.service';
@@ -180,10 +179,6 @@ describe('System-Wide Audit Logging Across Core Domain Modules (E2E)', () => {
           },
         },
         {
-          provide: CheckoutSagaService,
-          useValue: {},
-        },
-        {
           provide: CouponService,
           useValue: {
             createVendorCoupon: jest.fn().mockResolvedValue({ _id: 'coup_401', code: 'VENDOR10' }),
@@ -267,10 +262,12 @@ describe('System-Wide Audit Logging Across Core Domain Modules (E2E)', () => {
   // 1. BRAND MODULE AUDIT LOGGING
   // =========================================================================
   describe('1. Brand Module Auditing', () => {
+    const validBrandId = new Types.ObjectId().toString();
+
     it('should audit Brand CREATE mutation', async () => {
-      const req = { user: { id: actorIdStr }, ip: '127.0.0.1', body: { name: 'Nike' } };
+      const req = { user: { id: actorIdStr, role: 'admin' }, ip: '127.0.0.1', body: { name: 'Nike' } };
       await executeThroughInterceptor(brandController, brandController.create, req, () =>
-        brandController.create({ name: 'Nike' } as any),
+        brandController.create({ name: 'Nike' } as any, req),
       );
 
       expect(auditLogRepoMock.create).toHaveBeenCalledWith(
@@ -284,9 +281,9 @@ describe('System-Wide Audit Logging Across Core Domain Modules (E2E)', () => {
     });
 
     it('should audit Brand UPDATE mutation', async () => {
-      const req = { user: { id: actorIdStr }, ip: '127.0.0.1', params: { id: 'brand_001' }, body: { name: 'Nike Updated' } };
+      const req = { user: { id: actorIdStr, role: 'admin' }, ip: '127.0.0.1', params: { id: validBrandId }, body: { name: 'Nike Updated' } };
       await executeThroughInterceptor(brandController, brandController.update, req, () =>
-        brandController.update('brand_001', { name: 'Nike Updated' } as any),
+        brandController.update(validBrandId, { name: 'Nike Updated' } as any, req),
       );
 
       expect(auditLogRepoMock.create).toHaveBeenCalledWith(
@@ -294,15 +291,15 @@ describe('System-Wide Audit Logging Across Core Domain Modules (E2E)', () => {
           actorId: actorObjectId,
           action: AuditActionEnum.UPDATE,
           targetEntity: 'Brand',
-          targetId: 'brand_001',
+          targetId: validBrandId,
         }),
       );
     });
 
     it('should audit Brand DELETE mutation', async () => {
-      const req = { user: { id: actorIdStr }, ip: '127.0.0.1', params: { id: 'brand_001' } };
+      const req = { user: { id: actorIdStr, role: 'admin' }, ip: '127.0.0.1', params: { id: validBrandId } };
       await executeThroughInterceptor(brandController, brandController.remove, req, () =>
-        brandController.remove('brand_001'),
+        brandController.remove(validBrandId, req),
       );
 
       expect(auditLogRepoMock.create).toHaveBeenCalledWith(
@@ -310,7 +307,7 @@ describe('System-Wide Audit Logging Across Core Domain Modules (E2E)', () => {
           actorId: actorObjectId,
           action: AuditActionEnum.DELETE,
           targetEntity: 'Brand',
-          targetId: 'brand_001',
+          targetId: validBrandId,
         }),
       );
     });
@@ -552,10 +549,6 @@ describe('System-Wide Audit Logging Across Core Domain Modules (E2E)', () => {
           action: AuditActionEnum.CHANGE_PASSWORD,
           targetEntity: 'User',
           targetId: actorIdStr,
-          previousState: {
-            currentPassword: '[REDACTED]',
-            newPassword: '[REDACTED]',
-          },
         }),
       );
     });

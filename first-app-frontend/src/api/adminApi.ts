@@ -50,11 +50,26 @@ export const adminApi = {
   async updateEntityStatus(
     id: string,
     status: string,
-    rejectionReason?: string
+    payload?:
+      | string
+      | {
+          reason?: string;
+          rejectionReason?: string;
+          suspensionReason?: string;
+          reactivationReason?: string;
+        },
   ): Promise<SellingEntityAdmin> {
+    const body: Record<string, any> = { status };
+    if (typeof payload === 'string') {
+      body.reason = payload;
+      body.rejectionReason = payload;
+      body.suspensionReason = payload;
+    } else if (payload && typeof payload === 'object') {
+      Object.assign(body, payload);
+    }
     const res = await apiClient.patch<{ message: string; data: SellingEntityAdmin }>(
       `/selling-entities/${id}/status`,
-      { status, rejectionReason }
+      body,
     );
     return res.data.data;
   },
@@ -114,7 +129,17 @@ export const adminApi = {
   },
 
   async processVendorPayout(sellingEntityId: string): Promise<any> {
-    const res = await apiClient.post('/payments/payout', { sellingEntityId });
+    const res = await apiClient.post('/payments/payout/execute', { sellingEntityId });
+    return res.data;
+  },
+
+  async getAllPayoutRequests(): Promise<any[]> {
+    const res = await apiClient.get<{ success: boolean; data: any[] }>('/seller/payouts/all');
+    return res.data.data || [];
+  },
+
+  async processPayoutRequest(id: string, action: 'APPROVE' | 'REJECT', notes?: string): Promise<any> {
+    const res = await apiClient.patch(`/seller/payouts/${id}/process`, { action, notes });
     return res.data;
   },
 
@@ -188,8 +213,8 @@ export const adminApi = {
     entityId: string,
     params?: { period?: string; startDate?: string; endDate?: string }
   ): Promise<void> {
-    const res = await apiClient.get(`/admin/reports/vendors/${entityId}/csv`, {
-      params,
+    const res = await apiClient.get(`/admin/reports/vendors/${entityId}`, {
+      params: { ...params, format: 'csv' },
       responseType: 'blob',
     });
     const blob = new Blob([res.data], { type: 'text/csv;charset=utf-8;' });
@@ -200,6 +225,26 @@ export const adminApi = {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    window.URL.revokeObjectURL(url);
+  },
+
+  async downloadVendorReportPdf(
+    entityId: string,
+    params?: { period?: string; startDate?: string; endDate?: string }
+  ): Promise<void> {
+    const res = await apiClient.get(`/admin/reports/vendors/${entityId}`, {
+      params: { ...params, format: 'pdf' },
+      responseType: 'blob',
+    });
+    const blob = new Blob([res.data], { type: 'application/pdf' });
+    const url = window.URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.setAttribute('download', `vendor-report-${entityId}.pdf`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.URL.revokeObjectURL(url);
   },
 
   async getUsers(role?: string): Promise<any[]> {

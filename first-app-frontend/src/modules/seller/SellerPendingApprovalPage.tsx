@@ -6,10 +6,10 @@ import {
   LogOut,
   Home,
   CheckCircle2,
-  ShieldCheck,
 } from 'lucide-react';
 import { useAuthStore } from '../../store/useAuthStore';
 import apiClient from '../../api/client';
+import { KycDocumentUploadSection } from '../vendor/components/KycDocumentUploadSection';
 
 export const SellerPendingApprovalPage: React.FC = () => {
   const navigate = useNavigate();
@@ -47,25 +47,25 @@ export const SellerPendingApprovalPage: React.FC = () => {
 
   return (
     <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4 py-12" dir="rtl">
-      <div className="max-w-xl w-full bg-white rounded-3xl shadow-xl border border-slate-100 overflow-hidden text-center">
+      <div className="max-w-4xl w-full bg-white rounded-3xl shadow-xl border border-slate-100 overflow-hidden text-center">
         {/* Banner with animated hourglass / clock */}
-        <div className="bg-gradient-to-r from-amber-500 via-amber-600 to-orange-600 p-10 text-white relative">
-          <div className="w-20 h-20 bg-white/15 backdrop-blur-md rounded-3xl flex items-center justify-center mx-auto mb-4 border border-white/20 shadow-inner">
-            <Clock className="w-10 h-10 text-white animate-pulse" />
+        <div className="bg-gradient-to-r from-amber-500 via-amber-600 to-orange-600 p-8 sm:p-10 text-white relative">
+          <div className="w-16 h-16 sm:w-20 sm:h-20 bg-white/15 backdrop-blur-md rounded-3xl flex items-center justify-center mx-auto mb-4 border border-white/20 shadow-inner">
+            <Clock className="w-8 h-8 sm:w-10 sm:h-10 text-white animate-pulse" />
           </div>
           <span className="inline-block px-3.5 py-1 rounded-full text-xs font-bold bg-white/20 backdrop-blur-sm border border-white/30 text-white mb-2">
             حالة الطلب: قيد المراجعة والتدقيق
           </span>
-          <h1 className="text-2xl font-extrabold tracking-tight">
+          <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight">
             طلب انضمام متجرك قيد المراجعة الإدارية
           </h1>
-          <p className="text-amber-100 text-sm mt-2 max-w-sm mx-auto leading-relaxed">
-            شكراً لاهتمامك بالانضمام لمنصتنا! يقوم فريق الإدارة حالياً بمراجعة وتدقيق بيانات متجرك ومستنداتك
+          <p className="text-amber-100 text-xs sm:text-sm mt-2 max-w-lg mx-auto leading-relaxed">
+            شكراً لاهتمامك بالانضمام لمنصتنا! يقوم فريق الإدارة حالياً بمراجعة وتدقيق بيانات متجرك ومستنداتك الرسمية.
           </p>
         </div>
 
         {/* Content Details */}
-        <div className="p-8 space-y-6">
+        <div className="p-6 sm:p-8 space-y-6">
           {statusMessage && (
             <div className="bg-blue-50 text-blue-800 text-sm p-4 rounded-2xl border border-blue-200 shadow-sm animate-fade-in font-medium">
               {statusMessage}
@@ -100,11 +100,16 @@ export const SellerPendingApprovalPage: React.FC = () => {
               </div>
               <div className="text-left">
                 <span className="inline-block px-2.5 py-1 bg-amber-100 text-amber-800 font-semibold rounded-lg">
-                  PENDING_APPROVAL
+                  {user.entityStatus || 'PENDING_APPROVAL'}
                 </span>
               </div>
             </div>
           )}
+
+          {/* KYC Document Upload Section */}
+          <div className="border-t border-slate-100 pt-6">
+            <KycDocumentUploadSection />
+          </div>
 
           <p className="text-xs text-slate-500 leading-relaxed max-w-md mx-auto">
             تستغرق عملية المراجعة في العادة من 24 إلى 48 ساعة عمل. ستصلك رسالة عبر بريدك الإلكتروني فور اعتماد متجرك ليصبح بإمكانك إضافة المنتجات فوراً.
@@ -112,14 +117,6 @@ export const SellerPendingApprovalPage: React.FC = () => {
 
           {/* Actions */}
           <div className="space-y-3 pt-2">
-            <Link
-              to="/vendor/verification"
-              className="w-full py-3 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white font-bold rounded-xl shadow-md shadow-blue-500/20 transition-all flex items-center justify-center gap-2 text-sm"
-            >
-              <ShieldCheck className="w-4 h-4" />
-              <span>إدارة ورفع مستندات التوثيق الرسمية (KYC)</span>
-            </Link>
-
             <button
               onClick={checkStatus}
               disabled={isRefreshing}

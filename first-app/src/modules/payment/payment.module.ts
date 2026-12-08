@@ -1,4 +1,5 @@
-import { Module } from '@nestjs/common';
+import { Module, OnModuleInit } from '@nestjs/common';
+import { validateProductionPaymentConfig } from '../../common/utils/production-payment-guard.util';
 import { JwtModule } from '@nestjs/jwt';
 import { PaymentMongoModule } from '../../shared/modules/payment.mongo.module';
 import { EscrowMongoModule } from '../../shared/modules/escrow.mongo.module';
@@ -49,4 +50,8 @@ import { PaymentReconciliationService } from './payment-reconciliation.service';
     PaymentReconciliationService,
   ],
 })
-export class PaymentModule {}
+export class PaymentModule implements OnModuleInit {
+  onModuleInit(): void {
+    validateProductionPaymentConfig();
+  }
+}

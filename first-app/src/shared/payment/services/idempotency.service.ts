@@ -115,6 +115,49 @@ export class IdempotencyService {
   }
 
   /**
+   * Atomic Compare-and-Expire Lease Renewal.
+   * Renews TTL only if `ownerToken` still owns the lock.
+   */
+  async renewLock(
+    key: string,
+    ownerToken: string,
+    ttlSeconds: number,
+  ): Promise<boolean> {
+    if (!ownerToken) return false;
+    const lockKey = this.buildLockKey(key);
+
+    if (this.redisClient && this.redisClient.isOpen) {
+      const LUA_RENEW = `
+        if redis.call("get", KEYS[1]) == ARGV[1] then
+          return redis.call("expire", KEYS[1], tonumber(ARGV[2]))
+        else
+          return 0
+        end
+      `;
+      try {
+        const result = await this.redisClient.eval(LUA_RENEW, {
+          keys: [lockKey],
+          arguments: [ownerToken, String(ttlSeconds)],
+        });
+        return Number(result) === 1;
+      } catch (err: any) {
+        this.logger.error(
+          `[LOCK RENEW ERROR] Redis error renewing lock for key ${key}: ${err.message}`,
+        );
+        return false;
+      }
+    }
+
+    const now = Date.now();
+    const existing = this.memoryLocks.get(lockKey);
+    if (existing && existing.ownerToken === ownerToken && existing.expiresAt > now) {
+      existing.expiresAt = now + ttlSeconds * 1000;
+      return true;
+    }
+    return false;
+  }
+
+  /**
    * Safe Atomic Lock Release using Lua Compare-and-Delete Script (SEC-04).
    * Asserts stored owner token matches current worker's token before deleting.
    * Prevents Worker A from releasing Worker B's lock if A's lock expired.

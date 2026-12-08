@@ -33,8 +33,15 @@ export class Notification {
 
   @Prop({ type: Object })
   metadata?: Record<string, any>;
+
+  @Prop({ type: String, required: false })
+  eventId?: string;
 }
 
 export const NotificationSchema = SchemaFactory.createForClass(Notification);
 
 NotificationSchema.index({ userId: 1, isRead: 1, createdAt: -1 });
+NotificationSchema.index(
+  { eventId: 1 },
+  { unique: true, partialFilterExpression: { eventId: { $type: 'string' } } },
+);

@@ -7,6 +7,7 @@ import { Product, ProductSchema } from '../../models/product/product.schema';
 import { ProductRepo } from '../../models/product/product.repository';
 import { CartService } from './cart.service';
 import { CartController } from './cart.controller';
+import { SellingEntityMongoModule } from '../../shared/modules/selling-entity.mongo.module';
 
 @Module({
   imports: [
@@ -14,10 +15,10 @@ import { CartController } from './cart.controller';
       { name: Cart.name, schema: CartSchema },
       { name: Product.name, schema: ProductSchema },
     ]),
+    SellingEntityMongoModule,
   ],
   controllers: [CartController],
   providers: [CartService, CartRepo, ProductRepo, JwtService],
   exports: [CartService, CartRepo],
 })
 export class CartModule {}
-

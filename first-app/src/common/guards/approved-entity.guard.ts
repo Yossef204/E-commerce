@@ -73,6 +73,22 @@ export class ApprovedEntityGuard implements CanActivate {
       return true;
     }
 
+    // 3.1 Strict JWT claim cross-check: If JWT explicitly carries a restricted status claim,
+    // reject immediately with HTTP 403 without trusting a potentially stale positive cache hit.
+    const jwtEntityStatus = (user.entityStatus || '').toUpperCase().trim();
+    if (jwtEntityStatus === EntityStatusEnum.REJECTED) {
+      throw new ForbiddenException('تم رفض طلب تسجيل المتجر من قبل الإدارة');
+    }
+    if (
+      jwtEntityStatus === EntityStatusEnum.SUSPENDED ||
+      jwtEntityStatus === 'SUSPENDED'
+    ) {
+      throw new ForbiddenException('حساب التاجر معلق من قبل إدارة المنصة');
+    }
+    if (jwtEntityStatus === EntityStatusEnum.DEACTIVATED) {
+      throw new ForbiddenException('حساب التاجر معطل من قبل الإدارة');
+    }
+
     // 4. Lookup entityId from user payload
     let entityId: string | null =
       user.sellingEntityId?.toString() ||
@@ -195,7 +211,10 @@ export class ApprovedEntityGuard implements CanActivate {
       throw new ForbiddenException('تم رفض طلب تسجيل المتجر من قبل الإدارة');
     }
 
-    if (normalizedStatus === 'SUSPENDED') {
+    if (
+      normalizedStatus === EntityStatusEnum.SUSPENDED ||
+      normalizedStatus === 'SUSPENDED'
+    ) {
       throw new ForbiddenException('حساب التاجر معلق من قبل إدارة المنصة');
     }
 

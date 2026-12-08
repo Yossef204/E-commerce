@@ -1,8 +1,9 @@
-import { ApiProperty } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
   IsEnum,
   IsInt,
   IsNotEmpty,
+  IsOptional,
   IsString,
   Max,
   Min,
@@ -35,7 +36,7 @@ export class RequestUploadUrlDto {
   fileName: string;
 
   @ApiProperty({
-    description: 'MIME content type of the file (JPEG, PNG, PDF only)',
+    description: 'MIME content type of the file (JPEG, PNG, WebP, PDF only)',
     example: 'image/jpeg',
   })
   @IsString()
@@ -52,4 +53,18 @@ export class RequestUploadUrlDto {
     message: 'fileSize cannot exceed 5MB (5,242,880 bytes)',
   })
   fileSize: number;
+
+  @ApiPropertyOptional({
+    description: 'Optional SellingEntity ID for tenant context',
+  })
+  @IsOptional()
+  @IsString()
+  entityId?: string;
+
+  @ApiPropertyOptional({
+    description: 'Optional SellingEntity ID alias',
+  })
+  @IsOptional()
+  @IsString()
+  sellingEntityId?: string;
 }

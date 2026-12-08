@@ -1,25 +1,30 @@
-import { Test, TestingModule } from '@nestjs/testing';
-import { INestApplication, ValidationPipe } from '@nestjs/common';
+import { INestApplication } from '@nestjs/common';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import * as supertest from 'supertest';
 const request = (supertest as any).default || supertest;
-import { AppModule } from '../src/app.module';
 import { Connection, Types } from 'mongoose';
-import { getConnectionToken } from '@nestjs/mongoose';
 import * as jwt from 'jsonwebtoken';
 import { RolesEnum } from '../src/common/enums/roles';
 import { ConfigService } from '@nestjs/config';
+import {
+  startIsolatedReplSet,
+  stopIsolatedReplSet,
+  createIsolatedTestApp,
+  seedDefaultE2EFixtures,
+} from './isolated-test-harness';
+import { MongoMemoryReplSet } from 'mongodb-memory-server';
 
 jest.setTimeout(45000);
 
 describe('GraphQL Architecture, Security & Multi-Tenancy Verification (G01 - G12)', () => {
   let app: INestApplication;
   let connection: Connection;
+  let replset: MongoMemoryReplSet;
   let jwtSecret: string;
 
   const createdProductIds: Types.ObjectId[] = [];
 
-  // Entity references from MongoDB Atlas
+  // Authoritative entity references seeded into isolated in-memory ReplSet
   const VALID_CATEGORY_ID = '6ab2c7bef84808feea26dd6d'; // Electronics
   const SELLER_A_ENTITY_ID = '6abac731cfd5b2ef7df27056'; // Adidas (ACTIVE)
   const SELLER_A_USER_ID = '6abac730cfd5b2ef7df27055';
@@ -56,37 +61,41 @@ describe('GraphQL Architecture, Security & Multi-Tenancy Verification (G01 - G12
   };
 
   beforeAll(async () => {
-    const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [AppModule],
-    }).compile();
+    const isolated = await startIsolatedReplSet();
+    replset = isolated.replset;
 
-    app = moduleFixture.createNestApplication();
+    const testApp = await createIsolatedTestApp(isolated.uri, {
+      configureApp: (nestApp) => {
+        // Replicate main.ts scoped middleware for /graphql GET requests
+        nestApp.use('/graphql', (req: any, _res: any, next: any) => {
+          if (req.method === 'GET' && req.body === undefined) {
+            req.body = {};
+          }
+          next();
+        });
 
-    // Replicate main.ts scoped middleware for /graphql GET requests
-    app.use('/graphql', (req: any, _res: any, next: any) => {
-      if (req.method === 'GET' && req.body === undefined) {
-        req.body = {};
-      }
-      next();
+        const swaggerConfig = new DocumentBuilder()
+          .setTitle('Multi-Vendor Marketplace API')
+          .build();
+        const swaggerDoc = SwaggerModule.createDocument(nestApp, swaggerConfig);
+        SwaggerModule.setup('api/docs', nestApp, swaggerDoc);
+      },
     });
 
-    app.useGlobalPipes(
-      new ValidationPipe({
-        whitelist: true,
-        forbidNonWhitelisted: true,
-        transform: true,
-      }),
-    );
+    app = testApp.app;
+    connection = testApp.connection;
 
-    const swaggerConfig = new DocumentBuilder()
-      .setTitle('Multi-Vendor Marketplace API')
-      .build();
-    const swaggerDoc = SwaggerModule.createDocument(app, swaggerConfig);
-    SwaggerModule.setup('api/docs', app, swaggerDoc);
+    // Seed authoritative fixtures in-memory using the exact IDs
+    await seedDefaultE2EFixtures(connection, {
+      VALID_CATEGORY_ID,
+      SELLER_A_ENTITY_ID,
+      SELLER_A_USER_ID,
+      SELLER_B_ENTITY_ID,
+      SELLER_B_USER_ID,
+      SUPER_ADMIN_USER_ID,
+      CUSTOMER_USER_ID,
+    });
 
-    await app.init();
-
-    connection = app.get<Connection>(getConnectionToken());
     const configService = app.get<ConfigService>(ConfigService);
     jwtSecret =
       configService.get<string>('JWT_SECRET') ||
@@ -119,7 +128,7 @@ describe('GraphQL Architecture, Security & Multi-Tenancy Verification (G01 - G12
       permissions: [],
     });
 
-    // Seed test products for Seller A and Seller B in MongoDB Atlas
+    // Seed test products for Seller A and Seller B in isolated MongoDB
     const prodAId = new Types.ObjectId();
     await connection.collection('products').insertOne({
       _id: prodAId,
@@ -165,6 +174,9 @@ describe('GraphQL Architecture, Security & Multi-Tenancy Verification (G01 - G12
     } finally {
       if (app) {
         await app.close();
+      }
+      if (replset) {
+        await stopIsolatedReplSet(replset);
       }
     }
   }, 30000);
@@ -410,5 +422,26 @@ describe('GraphQL Architecture, Security & Multi-Tenancy Verification (G01 - G12
     expect(res.status).toBe(200);
     expect(res.body.errors).toBeDefined();
     expect(res.body.errors[0].extensions?.exception?.stacktrace).toBeUndefined();
+  });
+
+  // G13: Arbitrary GraphQL mutations are rejected by schema validation
+  it('G13: should reject any arbitrary GraphQL mutation request with a schema validation error', async () => {
+    const res = await request(app.getHttpServer())
+      .post('/graphql')
+      .send({
+        query: `
+          mutation {
+            createProduct(title: "Unauthorized Direct GraphQL Mutation") {
+              id
+            }
+          }
+        `,
+      });
+
+    expect([200, 400]).toContain(res.status);
+    expect(res.body.errors).toBeDefined();
+    expect(res.body.errors.length).toBeGreaterThan(0);
+    expect(res.body.errors[0].message).toMatch(/mutation|Cannot query field "createProduct" on type "Mutation"|Schema is not configured for mutations/i);
+    expect(res.body.data).toBeFalsy();
   });
 });

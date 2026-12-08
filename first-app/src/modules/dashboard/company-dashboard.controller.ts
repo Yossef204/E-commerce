@@ -24,12 +24,7 @@ export class CompanyDashboardController {
   ) {}
 
   @UseGuards(AuthenticationGuard)
-  @permissions(
-    Permission.PRODUCT_READ,
-    Permission.ORDER_READ,
-    PermissionEnum.ANALYTICS_READ_OWN,
-    PermissionEnum.ORDERS_SELLER_READ,
-  )
+  @permissions(Permission.ANALYTICS_READ_OWN)
   @Get('overview')
   @HttpCode(HttpStatus.OK)
   async getOverview(
@@ -60,7 +55,7 @@ export class CompanyDashboardController {
           'Access denied: You can only access your own selling entity dashboard',
         );
       }
-      effectiveEntityIdStr = userEntityId || querySellingEntityId;
+      effectiveEntityIdStr = userEntityId || undefined;
     }
 
     const entityObjectId =

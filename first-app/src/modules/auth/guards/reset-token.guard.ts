@@ -15,6 +15,9 @@ import {
 } from '../../../shared/cache/interfaces/cache-service.interface';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import type { Cache } from 'cache-manager';
+import { AuditService } from '../../audit/audit.service';
+import { EventEmitter2 } from '@nestjs/event-emitter';
+import { AuditActionEnum } from '../../../common/enums/audit-action.enum';
 
 @Injectable()
 export class ResetTokenGuard implements CanActivate {
@@ -33,13 +36,57 @@ export class ResetTokenGuard implements CanActivate {
     @Optional()
     @Inject(CACHE_MANAGER)
     private readonly cacheManager?: Cache,
+    @Optional() private readonly auditService?: AuditService,
+    @Optional() private readonly eventEmitter?: EventEmitter2,
   ) {}
+
+  private recordTokenRejected(reason: string, req: any, jti?: string): void {
+    try {
+      const ip = req?.ip || req?.headers?.['x-forwarded-for'] || '127.0.0.1';
+      const payload = {
+        actorId: null,
+        actorType: 'ANONYMOUS' as const,
+        action: AuditActionEnum.TOKEN_REJECTED,
+        targetEntity: 'Token',
+        targetId: jti || 'REJECTED_RESET_TOKEN',
+        newState: { reason, status: 'REJECTED' },
+        ipAddress: String(ip),
+        tenantScope: 'GLOBAL',
+      };
+      if (this.auditService) {
+        this.auditService.logAction(payload).catch(() => {});
+      } else if (this.eventEmitter) {
+        this.eventEmitter.emit('audit.log', {
+          actorId: payload.actorId,
+          action: payload.action,
+          targetEntity: payload.targetEntity,
+          targetId: payload.targetId,
+          previousState: undefined,
+          newState: payload.newState,
+          ipAddress: payload.ipAddress,
+          options: { actorType: payload.actorType, tenantScope: payload.tenantScope },
+        });
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const request = context.switchToHttp().getRequest();
-    const authorization = request?.headers?.authorization;
+    let authorization = request?.headers?.authorization;
+
+    // Support resetToken supplied in Authorization Bearer header OR in body / query
+    if (!authorization || !authorization.startsWith('Bearer ')) {
+      const fallbackToken =
+        request?.body?.resetToken || request?.query?.resetToken;
+      if (fallbackToken && typeof fallbackToken === 'string') {
+        authorization = `Bearer ${fallbackToken.trim()}`;
+      }
+    }
 
     if (!authorization || !authorization.startsWith('Bearer ')) {
+      this.recordTokenRejected('MISSING_BEARER_TOKEN', request);
       throw new UnauthorizedException(
         'يرجى تقديم رمز الاستعادة (Bearer Token)',
       );
@@ -47,6 +94,7 @@ export class ResetTokenGuard implements CanActivate {
 
     const token = authorization.substring(7).trim();
     if (!token) {
+      this.recordTokenRejected('EMPTY_BEARER_TOKEN', request);
       throw new UnauthorizedException(
         'يرجى تقديم رمز الاستعادة (Bearer Token)',
       );
@@ -67,18 +115,21 @@ export class ResetTokenGuard implements CanActivate {
         secret: resetSecret,
       });
     } catch {
+      this.recordTokenRejected('INVALID_OR_EXPIRED_JWT', request);
       throw new UnauthorizedException(
         'رمز استعادة كلمة المرور غير صالح أو منتهي الصلاحية',
       );
     }
 
     if (!payload || payload.purpose !== 'password_reset' || !payload.email) {
+      this.recordTokenRejected('INVALID_PURPOSE_OR_EMAIL', request, payload?.jti);
       throw new UnauthorizedException(
         'نوع الرمز غير صالح لإعادة تعيين كلمة المرور',
       );
     }
 
     if (!payload.jti) {
+      this.recordTokenRejected('MISSING_JTI', request);
       throw new UnauthorizedException(
         'رمز استعادة كلمة المرور غير صالح أو مفقود المعرّف الفريد',
       );
@@ -86,6 +137,7 @@ export class ResetTokenGuard implements CanActivate {
 
     // Concurrency / Race Condition Guard: ensure synchronous single-entry check for the jti
     if (ResetTokenGuard.processingJti.has(payload.jti)) {
+      this.recordTokenRejected('CONCURRENT_JTI_REUSE', request, payload.jti);
       throw new UnauthorizedException(
         'تم استخدام رمز الاستعادة مسبقاً أو تم إبطاله',
       );
@@ -111,6 +163,7 @@ export class ResetTokenGuard implements CanActivate {
     }
 
     if (!isValid) {
+      this.recordTokenRejected('REVOKED_OR_ALREADY_USED_JTI', request, payload.jti);
       throw new UnauthorizedException(
         'تم استخدام رمز الاستعادة مسبقاً أو تم إبطاله',
       );

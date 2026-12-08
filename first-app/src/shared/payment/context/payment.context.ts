@@ -56,6 +56,10 @@ export class PaymentContext {
     const raw = (method || '').trim().toUpperCase();
     let normalized = raw;
 
+    if (raw === PaymentMethod.MOCK && process.env.NODE_ENV === 'production') {
+      throw new BadRequestException('Mock payments are unavailable in production.');
+    }
+
     if (raw === 'CASH_ON_DELIVERY' || raw === 'COD') {
       normalized = PaymentMethod.COD;
     } else if (
@@ -80,10 +84,6 @@ export class PaymentContext {
 
     const strategy = this.strategies.get(normalized) || this.strategies.get(raw);
     if (!strategy) {
-      if (this.strategies.has(PaymentMethod.MOCK)) {
-        this.logger.warn(`Strategy for "${method}" not found. Falling back to MOCK.`);
-        return this.strategies.get(PaymentMethod.MOCK)!;
-      }
       throw new BadRequestException(`طريقة الدفع المحددة غير مدعومة: ${method}`);
     }
     return strategy;

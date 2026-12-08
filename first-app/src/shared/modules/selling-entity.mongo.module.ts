@@ -5,6 +5,7 @@ import {
   SellingEntity,
   SellingEntitySchema,
 } from '../../models/selling-entity/selling-entity.schema';
+import { MerchantEligibilityService } from '../../modules/selling-entity/merchant-eligibility.service';
 
 @Module({
   imports: [
@@ -16,7 +17,7 @@ import {
     ]),
   ],
   controllers: [],
-  providers: [SellingEntityRepo],
-  exports: [SellingEntityRepo],
+  providers: [SellingEntityRepo, MerchantEligibilityService],
+  exports: [SellingEntityRepo, MerchantEligibilityService],
 })
 export class SellingEntityMongoModule {}
