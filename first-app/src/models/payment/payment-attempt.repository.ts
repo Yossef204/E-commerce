@@ -125,6 +125,7 @@ export class PaymentAttemptRepo extends AbstractRepo<TPaymentAttempt> {
       .findOneAndUpdate(
         {
           attemptId,
+          status: { $in: [PaymentAttemptStatusEnum.PENDING, PaymentAttemptStatusEnum.INITIATED] },
           $or: [
             { 'providerMetadata.reconciliationLeaseExpiresAt': { $exists: false } },
             { 'providerMetadata.reconciliationLeaseExpiresAt': { $lt: now } },

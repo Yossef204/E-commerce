@@ -37,6 +37,9 @@ export interface CompanyVerificationStatus {
 export interface MyVerificationStatusResponse {
   userVerification: UserVerificationStatus;
   companyVerification?: CompanyVerificationStatus;
+  entityStatus?: string;
+  entityType?: 'INDEPENDENT_SELLER' | 'COMPANY' | string;
+  sellingEntityId?: string;
 }
 
 export interface RequestUploadUrlPayload {
@@ -100,11 +103,20 @@ export interface PendingQueueItem {
   storageKey?: string;
   ownerDetails?: {
     userName?: string;
+    name?: string;
     email?: string;
+    phoneNumber?: string;
+    phone?: string;
+    role?: string;
+    sellingEntityId?: string;
     tradeName?: string;
     sellerFullName?: string;
     companyLegalName?: string;
     type?: string;
+    entityType?: string;
+    entityStatus?: string;
+    commercialRegister?: string;
+    taxNumber?: string;
   };
 }
 

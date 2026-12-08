@@ -2,11 +2,14 @@ import { Type } from 'class-transformer';
 import {
   IsArray,
   IsEnum,
+  IsInt,
   IsMongoId,
   IsNotEmpty,
   IsNumber,
   IsOptional,
   IsString,
+  Matches,
+  Max,
   Min,
   ValidateNested,
 } from 'class-validator';
@@ -15,6 +18,7 @@ import { CreateVariantDto } from './create-variant.dto';
 
 export class CreateProductDto {
   @IsString()
+  @Matches(/\S/, { message: 'Title cannot be empty or pure whitespace' })
   @IsNotEmpty()
   title: string;
 
@@ -47,8 +51,11 @@ export class CreateProductDto {
   @IsOptional()
   price?: number;
 
-  @IsNumber()
+  @IsInt({ message: 'initialStock must be an integer' })
   @Min(0)
+  @Max(Number.MAX_SAFE_INTEGER, {
+    message: `initialStock cannot exceed ${Number.MAX_SAFE_INTEGER}`,
+  })
   @IsOptional()
   initialStock?: number;
 
@@ -63,16 +70,27 @@ export class CreateProductDto {
   description?: string;
 
   @IsString()
+  @Matches(/^(https?:\/\/|[a-zA-Z0-9_\-\/]+\.(jpg|jpeg|png|webp|gif|svg)(\?.*)?$)/i, {
+    message: 'image must be a valid URL or image path',
+  })
   @IsOptional()
   image?: string;
 
   @IsArray()
   @IsString({ each: true })
+  @Matches(/^(https?:\/\/|[a-zA-Z0-9_\-\/]+\.(jpg|jpeg|png|webp|gif|svg)(\?.*)?$)/i, {
+    each: true,
+    message: 'Each image must be a valid URL or image path',
+  })
   @IsOptional()
   images?: string[];
 
   @IsArray()
   @IsString({ each: true })
+  @Matches(/^(https?:\/\/|[a-zA-Z0-9_\-\/]+\.(jpg|jpeg|png|webp|gif|svg)(\?.*)?$)/i, {
+    each: true,
+    message: 'Each subImage must be a valid URL or image path',
+  })
   @IsOptional()
   subImages?: string[];
 }

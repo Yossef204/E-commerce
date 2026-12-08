@@ -8,9 +8,13 @@ import {
 import { AuditActionEnum } from '../../../common/enums/audit-action.enum';
 
 export class CreateAuditLogDto {
-  @IsNotEmpty()
+  @IsOptional()
   @IsString()
-  actorId: string;
+  actorId?: string | null;
+
+  @IsOptional()
+  @IsEnum(['USER', 'SYSTEM', 'WEBHOOK', 'ANONYMOUS'])
+  actorType?: 'USER' | 'SYSTEM' | 'WEBHOOK' | 'ANONYMOUS';
 
   @IsNotEmpty()
   @IsEnum(AuditActionEnum)
@@ -35,4 +39,43 @@ export class CreateAuditLogDto {
   @IsOptional()
   @IsString()
   ipAddress?: string;
+
+  @IsOptional()
+  @IsString()
+  tenantScope?: string;
+
+  @IsOptional()
+  @IsString()
+  sellingEntityId?: string | null;
+
+  @IsOptional()
+  @IsString()
+  idempotencyNamespace?: string;
+
+  @IsOptional()
+  @IsString()
+  idempotencyKey?: string;
+
+  @IsOptional()
+  @IsString()
+  correlationId?: string;
+
+  @IsOptional()
+  @IsString()
+  origin?: string;
+
+  @IsOptional()
+  @IsString()
+  hmacSignature?: string;
+
+  @IsOptional()
+  @IsString()
+  keyVersion?: string;
+
+  @IsOptional()
+  @IsString()
+  signatureAlgorithm?: string;
+
+  @IsOptional()
+  signedAt?: Date;
 }

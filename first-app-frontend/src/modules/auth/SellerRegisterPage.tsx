@@ -8,7 +8,7 @@ import {
   User as UserIcon,
   Phone,
   FileText,
-  FileCheck,
+  ShieldCheck,
   AlertCircle,
   ArrowRight,
 } from 'lucide-react';
@@ -29,7 +29,6 @@ export const SellerRegisterPage: React.FC = () => {
   const [storeName, setStoreName] = useState('');
   const [description, setDescription] = useState('');
   const [taxOrCommercialNumber, setTaxOrCommercialNumber] = useState('');
-  const [documentUrl, setDocumentUrl] = useState('');
 
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -81,7 +80,6 @@ export const SellerRegisterPage: React.FC = () => {
         description: description.trim() || undefined,
         businessType: role === 'COMPANY_ADMIN' ? 'COMPANY' : 'INDEPENDENT_SELLER',
         taxOrCommercialNumber: taxOrCommercialNumber.trim(),
-        documentUrl: documentUrl.trim() || undefined,
       });
 
       // عند النجاح: التوجيه فوراً إلى صفحة التحقق مع تمرير البريد الإلكتروني
@@ -346,24 +344,14 @@ export const SellerRegisterPage: React.FC = () => {
               />
             </div>
 
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                رابط المستندات الثبوتية (سجل تجاري / بطاقة ضريبية / هوية)
-              </label>
-              <div className="relative">
-                <input
-                  type="url"
-                  value={documentUrl}
-                  onChange={(e) => setDocumentUrl(e.target.value)}
-                  placeholder="https://example.com/document.pdf"
-                  dir="ltr"
-                  className="w-full pr-3 pl-10 py-2.5 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white text-sm text-right"
-                />
-                <FileCheck className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
+            <div className="bg-blue-50/80 border border-blue-200/80 rounded-2xl p-4 text-blue-900 text-xs flex items-start gap-3">
+              <ShieldCheck className="w-5 h-5 text-blue-600 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-bold text-slate-900">ملاحظة بشأن توثيق المستندات الرسمية (KYC):</p>
+                <p className="mt-1 text-slate-600 leading-relaxed">
+                  لا يتطلب التسجيل المبدئي رفع أي مستندات الآن. بعد إنشاء وتفعيل حسابك، سيُتاح لك رفع المستندات الثبوتية (بطاقة الرقم القومي أو السجل التجاري) مباشرة وبشكل آمن من لوحة التحكم لتسريع اعتماد متجرك.
+                </p>
               </div>
-              <p className="text-[11px] text-slate-500 mt-1">
-                اختياري: يمكنك تزويدنا برابط مستنداتك لتسريع وتيرة تدقيق واعتماد المتجر
-              </p>
             </div>
           </div>
 

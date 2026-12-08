@@ -676,7 +676,7 @@ describe('PaymentWebhookController - Payment Attempt Tracking & Identifier Corre
   });
 
   // Scenario 14: Historical Payment records created before the migration
-  it('Scenario 14: falls back to safe historical reconciliation when no PaymentAttempt document exists', async () => {
+  it('Scenario 14: rejects historical capture when no persisted PaymentAttempt exists', async () => {
     const mainOrder = { _id: validOrderId, customerId: validCustomerId, orderNumber: 'ORD-HISTORICAL-14', totalAmount: 100.0 };
     const payment = { _id: validPaymentId, mainOrderId: validOrderId, status: PaymentStatusEnum.PENDING, amount: 100.0 };
 
@@ -703,7 +703,12 @@ describe('PaymentWebhookController - Payment Attempt Tracking & Identifier Corre
     };
 
     const res = await (controller as any).processSuccessfulPayment('7770014', 'ORD-HISTORICAL-14', payload);
-    expect(res.success).toBe(true);
-    expect(res.mainOrder.orderNumber).toBe('ORD-HISTORICAL-14');
+    expect(res.success).toBe(false);
+    expect(res.mismatchType).toBe('ORDER_MISMATCH');
+    expect(mockMainOrderRepo.updateOne).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ $set: expect.objectContaining({ status: MainOrderStatusEnum.PAID }) }),
+      expect.anything(),
+    );
   });
 });

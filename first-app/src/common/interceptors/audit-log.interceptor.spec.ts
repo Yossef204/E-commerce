@@ -1,10 +1,9 @@
 import { ExecutionContext, CallHandler } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
-import { of, throwError } from 'rxjs';
+import { of } from 'rxjs';
 import { AuditLogInterceptor } from './audit-log.interceptor';
 import { AuditService } from '../../modules/audit/audit.service';
 import { AuditActionEnum } from '../enums/audit-action.enum';
-import { AUDITABLE_KEY } from '../decorators/auditable.decorator';
 
 describe('AuditLogInterceptor', () => {
   let interceptor: AuditLogInterceptor;
@@ -19,15 +18,16 @@ describe('AuditLogInterceptor', () => {
     interceptor = new AuditLogInterceptor(reflector, auditService as AuditService);
   });
 
-  const createMockContext = (req: any): ExecutionContext => ({
-    getHandler: jest.fn(),
-    getClass: jest.fn(),
-    switchToHttp: () => ({
-      getRequest: () => req,
-      getResponse: () => ({}),
-      getNext: () => ({}),
-    }),
-  } as unknown as ExecutionContext);
+  const createMockContext = (req: any): ExecutionContext =>
+    ({
+      getHandler: jest.fn(),
+      getClass: jest.fn(),
+      switchToHttp: () => ({
+        getRequest: () => req,
+        getResponse: () => ({}),
+        getNext: () => ({}),
+      }),
+    }) as unknown as ExecutionContext;
 
   it('should pass through without auditing if @Auditable metadata is not present', (done) => {
     jest.spyOn(reflector, 'getAllAndOverride').mockReturnValue(undefined);
@@ -46,7 +46,7 @@ describe('AuditLogInterceptor', () => {
     });
   });
 
-  it('should intercept, resolve targetId, sanitize state, and log action for decorated endpoint', (done) => {
+  it('should omit previousState on CREATE action and sanitize newState', (done) => {
     jest.spyOn(reflector, 'getAllAndOverride').mockReturnValue({
       targetEntity: 'Product',
       action: AuditActionEnum.CREATE,
@@ -79,40 +79,40 @@ describe('AuditLogInterceptor', () => {
           action: AuditActionEnum.CREATE,
           targetEntity: 'Product',
           targetId: '650000000000000000000002',
-          previousState: {
-            name: 'Wireless Headphones',
-            price: 99,
-            secret: '[REDACTED]',
-          },
+          previousState: undefined,
           newState: {
             _id: '650000000000000000000002',
             name: 'Wireless Headphones',
             token: '[REDACTED]',
           },
           ipAddress: '192.168.1.100',
+          tenantScope: 'GLOBAL',
         });
         done();
       },
     });
   });
 
-  it('should sanitize nested sensitive fields like password and otp', (done) => {
+  it('should extract previousState on UPDATE when previousStateExtractor is configured', (done) => {
+    const preMutationState = {
+      currentPassword: 'oldPassword123!',
+      newPassword: 'newSecurePassword456@',
+      otp: '123456',
+      nested: {
+        secret: 'internal',
+        normalField: 'visible',
+      },
+    };
+
     jest.spyOn(reflector, 'getAllAndOverride').mockReturnValue({
       targetEntity: 'User',
       action: AuditActionEnum.CHANGE_PASSWORD,
+      previousStateExtractor: () => preMutationState,
     });
 
     const mockReq = {
       user: { sub: '650000000000000000000003' },
-      body: {
-        currentPassword: 'oldPassword123!',
-        newPassword: 'newSecurePassword456@',
-        otp: '123456',
-        nested: {
-          secret: 'internal',
-          normalField: 'visible',
-        },
-      },
+      body: preMutationState,
       ip: '127.0.0.1',
     };
     const context = createMockContext(mockReq);
@@ -136,6 +136,69 @@ describe('AuditLogInterceptor', () => {
                 normalField: 'visible',
               },
             },
+          }),
+        );
+        done();
+      },
+    });
+  });
+
+  it('should omit previousState on UPDATE if previousStateExtractor is not provided', (done) => {
+    jest.spyOn(reflector, 'getAllAndOverride').mockReturnValue({
+      targetEntity: 'Product',
+      action: AuditActionEnum.UPDATE,
+    });
+
+    const mockReq = {
+      user: { id: '650000000000000000000001' },
+      body: { price: 150 },
+      params: { id: 'prod_999' },
+      ip: '127.0.0.1',
+    };
+    const context = createMockContext(mockReq);
+    const next: CallHandler = {
+      handle: () => of({ success: true, data: { _id: 'prod_999', price: 150 } }),
+    };
+
+    interceptor.intercept(context, next).subscribe({
+      next: () => {
+        expect(auditService.logAction).toHaveBeenCalledWith(
+          expect.objectContaining({
+            targetEntity: 'Product',
+            targetId: 'prod_999',
+            action: AuditActionEnum.UPDATE,
+            previousState: undefined,
+          }),
+        );
+        done();
+      },
+    });
+  });
+
+  it('should ignore req.body.sellingEntityId and enforce Zero-Trust tenant attribution', (done) => {
+    jest.spyOn(reflector, 'getAllAndOverride').mockReturnValue({
+      targetEntity: 'Order',
+      action: AuditActionEnum.STATUS_CHANGE,
+    });
+
+    // Malicious attempt to spoof sellingEntityId via body
+    const mockReq = {
+      user: { id: 'actor_1', sellingEntityId: 'verified_tenant_1' },
+      body: { sellingEntityId: 'victim_tenant_2', status: 'SHIPPED' },
+      params: { id: 'order_123' },
+      ip: '127.0.0.1',
+    };
+    const context = createMockContext(mockReq);
+    const next: CallHandler = {
+      handle: () => of({ success: true }),
+    };
+
+    interceptor.intercept(context, next).subscribe({
+      next: () => {
+        expect(auditService.logAction).toHaveBeenCalledWith(
+          expect.objectContaining({
+            sellingEntityId: 'verified_tenant_1',
+            tenantScope: 'SELLING_ENTITY',
           }),
         );
         done();
@@ -203,52 +266,15 @@ describe('AuditLogInterceptor', () => {
     });
   });
 
-  it('should handle circular references without throwing Maximum call stack size exceeded', (done) => {
-    jest.spyOn(reflector, 'getAllAndOverride').mockReturnValue({
-      targetEntity: 'Brand',
-      action: AuditActionEnum.CREATE,
-    });
-
+  it('should handle circular references without throwing Maximum call stack size exceeded', () => {
     const circularObj: any = { name: 'Nike', token: 'secret-token' };
-    circularObj.self = circularObj; // circular reference
+    circularObj.self = circularObj;
 
-    const mockReq = {
-      user: { id: 'admin123' },
-      body: circularObj,
-      ip: '127.0.0.1',
-    };
-    const context = createMockContext(mockReq);
-
-    const responsePayload: any = { success: true, data: { _id: 'brand999', name: 'Nike' } };
-    responsePayload.data.loop = responsePayload; // circular reference in response
-
-    const next: CallHandler = {
-      handle: () => of(responsePayload),
-    };
-
-    expect(() => {
-      interceptor.intercept(context, next).subscribe({
-        next: (res) => {
-          expect(res).toBeDefined();
-          expect(auditService.logAction).toHaveBeenCalledWith(
-            expect.objectContaining({
-              targetEntity: 'Brand',
-              targetId: 'brand999',
-              action: AuditActionEnum.CREATE,
-              previousState: expect.objectContaining({
-                name: 'Nike',
-                token: '[REDACTED]',
-              }),
-              newState: expect.objectContaining({
-                _id: 'brand999',
-                name: 'Nike',
-              }),
-            }),
-          );
-          done();
-        },
-      });
-    }).not.toThrow();
+    const sanitized = interceptor.sanitizeState(circularObj);
+    expect(sanitized).toBeDefined();
+    expect(sanitized?.name).toBe('Nike');
+    expect(sanitized?.token).toBe('[REDACTED]');
+    expect(sanitized?.self).toBe('[CIRCULAR]');
   });
 
   it('should safely serialize Mongoose-like documents with .toObject() and internal properties', (done) => {
@@ -302,4 +328,3 @@ describe('AuditLogInterceptor', () => {
     });
   });
 });
-

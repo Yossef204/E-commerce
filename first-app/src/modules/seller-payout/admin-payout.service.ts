@@ -1,4 +1,19 @@
-import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const PDFDocument = require('pdfkit');
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const ArabicReshaper = require('arabic-reshaper');
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const bidiFactory = require('bidi-js');
+import * as fs from 'fs';
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  Optional,
+  Inject,
+  forwardRef,
+} from '@nestjs/common';
 import { Types } from 'mongoose';
 import { LedgerRepo } from '../../models/ledger/ledger.repository';
 import { SellingEntityRepo } from '../../models/selling-entity/selling-entity.repository';
@@ -13,6 +28,11 @@ import {
 import { EntityOrderStatusEnum } from '../../common/enums/entity-order-status.enum';
 import { PayoutRequestStatusEnum } from '../../models/payout/payout-request.schema';
 import { EscrowStatusEnum } from '../../common/enums/escrow-status.enum';
+import { LedgerAccountEnum } from '../../common/enums/ledger-account.enum';
+import { LedgerEntryTypeEnum } from '../../common/enums/ledger-entry-type.enum';
+import { PaymentMethodEnum } from '../../common/enums/payment-method.enum';
+import { ReturnStatusEnum } from '../../common/enums/return-status.enum';
+import { SellerPayoutService } from './seller-payout.service';
 
 export interface VendorFinancialSummaryLive {
   sellingEntityId: string;
@@ -54,7 +74,32 @@ export interface VendorPeriodReport {
     commissionAmount?: number;
     status: string;
     createdAt: string;
+    paymentMethod?: string;
   }>;
+  grossCommittedSales?: number;
+  deliveredSales?: number;
+  deliveredCodSales?: number;
+  deliveredOnlineSales?: number;
+  merchantEconomicEntitlement?: number;
+  reconciliation?: {
+    isBalanced: boolean;
+    totalOrdersAudited: number;
+    discrepancies: Array<{
+      orderId?: string;
+      entityOrderId?: string;
+      code: string;
+      message: string;
+      severity: 'CRITICAL' | 'WARNING';
+    }>;
+  };
+  walletSummary?: {
+    pendingBalance: number;
+    availableBalance: number;
+    withdrawnBalance: number;
+    platformDues: number;
+    reservedBalance: number;
+    currency: string;
+  };
 }
 
 export interface VendorDecisionAnalytics {
@@ -101,6 +146,9 @@ export class AdminPayoutService {
     private readonly returnRequestRepo: ReturnRequestRepo,
     private readonly payoutRequestRepo: PayoutRequestRepo,
     private readonly escrowRepo: EscrowRepo,
+    @Optional()
+    @Inject(forwardRef(() => SellerPayoutService))
+    private readonly sellerPayoutService?: SellerPayoutService,
   ) {}
 
   /**
@@ -176,8 +224,24 @@ export class AdminPayoutService {
           totalPlatformFees: {
             $sum: {
               $cond: [
-                { $eq: ['$entryType', LedgerMovementTypeEnum.PLATFORM_FEE_DEBIT] },
-                { $abs: '$amount' },
+                {
+                  $and: [
+                    { $eq: ['$entryType', LedgerMovementTypeEnum.PLATFORM_FEE_DEBIT] },
+                    { $eq: ['$status', LedgerEntryStatusEnum.SETTLED] },
+                  ],
+                },
+                {
+                  $cond: [
+                    {
+                      $or: [
+                        { $eq: ['$type', LedgerEntryTypeEnum.CREDIT] },
+                        { $gt: ['$amount', 0] },
+                      ],
+                    },
+                    { $multiply: [{ $abs: '$amount' }, -1] },
+                    { $abs: '$amount' },
+                  ],
+                },
                 0,
               ],
             },
@@ -188,6 +252,7 @@ export class AdminPayoutService {
                 {
                   $and: [
                     { $eq: ['$entryType', LedgerMovementTypeEnum.PLATFORM_FEE_DEBIT] },
+                    { $eq: ['$status', LedgerEntryStatusEnum.SETTLED] },
                     {
                       $or: [
                         { $eq: ['$paymentMethod', 'COD'] },
@@ -197,7 +262,18 @@ export class AdminPayoutService {
                     },
                   ],
                 },
-                { $abs: '$amount' },
+                {
+                  $cond: [
+                    {
+                      $or: [
+                        { $eq: ['$type', LedgerEntryTypeEnum.CREDIT] },
+                        { $gt: ['$amount', 0] },
+                      ],
+                    },
+                    { $multiply: [{ $abs: '$amount' }, -1] },
+                    { $abs: '$amount' },
+                  ],
+                },
                 0,
               ],
             },
@@ -286,6 +362,20 @@ export class AdminPayoutService {
       outstandingCodDebt = totalCodPlatformFees - Math.max(0, netCreditEarnings);
     }
 
+    // Reuse authoritative wallet balance from SellerPayoutService if available
+    if (this.sellerPayoutService) {
+      try {
+        const wallet = await this.sellerPayoutService.getWalletBalance(entityId);
+        availablePayoutBalance = wallet.availableBalance;
+        outstandingCodDebt = wallet.platformDues;
+        heldEscrowBalance = wallet.pendingBalance;
+      } catch (err: any) {
+        this.logger.warn(
+          `Could not sync live wallet with sellerPayoutService: ${err?.message}`,
+        );
+      }
+    }
+
     // Payout History
     const payoutHistory = await this.payoutRequestRepo.model
       .find({ sellingEntityId: entityId })
@@ -346,15 +436,30 @@ export class AdminPayoutService {
     let end: Date;
 
     const period = (query.period || 'month').toLowerCase();
+    if (!['day', 'month', 'year', 'custom'].includes(period)) {
+      throw new BadRequestException('Invalid period. Supported values: day, month, year, custom');
+    }
     if (period === 'day') {
       start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
       end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
     } else if (period === 'year') {
       start = new Date(now.getFullYear(), 0, 1, 0, 0, 0, 0);
       end = new Date(now.getFullYear(), 11, 31, 23, 59, 59, 999);
-    } else if (period === 'custom' && query.startDate) {
+    } else if (period === 'custom') {
+      if (!query.startDate) {
+        throw new BadRequestException('startDate is required when period is custom');
+      }
       start = new Date(query.startDate);
       end = query.endDate ? new Date(query.endDate) : new Date();
+      if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+        throw new BadRequestException('Invalid startDate or endDate');
+      }
+      if (query.endDate && /^\d{4}-\d{2}-\d{2}$/.test(query.endDate.trim())) {
+        end.setUTCHours(23, 59, 59, 999);
+      }
+      if (start > end) {
+        throw new BadRequestException('startDate must not be after endDate');
+      }
     } else {
       // default: month
       start = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
@@ -380,7 +485,69 @@ export class AdminPayoutService {
       (o) => o.status === EntityOrderStatusEnum.DELIVERED,
     ).length;
 
-    // 2. Ledger entries within period
+    // 2. Orders Turnover Metrics
+    const eligibleStatuses = [
+      EntityOrderStatusEnum.CONFIRMED,
+      EntityOrderStatusEnum.PROCESSING,
+      EntityOrderStatusEnum.SHIPPED,
+      EntityOrderStatusEnum.DELIVERED,
+    ];
+
+    const eligibleOrders = orders.filter((o) =>
+      eligibleStatuses.includes(o.status as any),
+    );
+
+    const round2 = (val: number) => Math.round(val * 100) / 100;
+
+    // Gross Committed Sales (Trading Turnover across all payment methods)
+    const grossCommittedSales = round2(
+      eligibleOrders.reduce(
+        (sum, o) => sum + ((o.subtotal || 0) - (o.discountAmount || 0)),
+        0,
+      ),
+    );
+
+    // Delivered Sales (Realized merchandise turnover)
+    const deliveredOrders = orders.filter(
+      (o) => o.status === EntityOrderStatusEnum.DELIVERED,
+    );
+
+    const deliveredSales = round2(
+      deliveredOrders.reduce(
+        (sum, o) => sum + ((o.subtotal || 0) - (o.discountAmount || 0)),
+        0,
+      ),
+    );
+
+    // Delivered COD Sales (Physical cash collected directly by merchant)
+    const deliveredCodSales = round2(
+      deliveredOrders
+        .filter(
+          (o) =>
+            (o as any).paymentMethod === PaymentMethodEnum.COD ||
+            (o as any).paymentMethod === 'COD',
+        )
+        .reduce(
+          (sum, o) => sum + ((o.subtotal || 0) - (o.discountAmount || 0)),
+          0,
+        ),
+    );
+
+    // Delivered Online Sales
+    const deliveredOnlineSales = round2(
+      deliveredOrders
+        .filter(
+          (o) =>
+            (o as any).paymentMethod !== PaymentMethodEnum.COD &&
+            (o as any).paymentMethod !== 'COD',
+        )
+        .reduce(
+          (sum, o) => sum + ((o.subtotal || 0) - (o.discountAmount || 0)),
+          0,
+        ),
+    );
+
+    // 3. Ledger entries within period
     const ledgerEntries = await this.ledgerRepo.model
       .find({
         sellingEntityId: entityId,
@@ -389,27 +556,27 @@ export class AdminPayoutService {
       .lean()
       .exec();
 
-    let grossSales = 0;
-    let platformFees = 0;
-    let totalRefundedAmount = 0;
-
+    // Calculate signed settled platform fees (Settled debits minus reversal credits)
+    let settledPlatformFees = 0;
     for (const entry of ledgerEntries) {
-      const amt = Math.abs(entry.amount || 0);
-      if (entry.entryType === LedgerMovementTypeEnum.ORDER_CREDIT) {
-        grossSales += amt;
-      } else if (entry.entryType === LedgerMovementTypeEnum.PLATFORM_FEE_DEBIT) {
-        platformFees += amt;
-      } else if (entry.entryType === LedgerMovementTypeEnum.REFUND_DEBIT) {
-        totalRefundedAmount += amt;
+      if (
+        entry.entryType === LedgerMovementTypeEnum.PLATFORM_FEE_DEBIT &&
+        entry.status === LedgerEntryStatusEnum.SETTLED
+      ) {
+        const amt = Math.abs(entry.amount || 0);
+        if (
+          entry.type === LedgerEntryTypeEnum.CREDIT ||
+          (entry.amount || 0) > 0
+        ) {
+          settledPlatformFees -= amt; // Commission refunded to seller
+        } else {
+          settledPlatformFees += amt; // Commission retained by platform
+        }
       }
     }
+    settledPlatformFees = round2(settledPlatformFees);
 
-    // Fallback: If no order credit in ledger, sum orders subtotal
-    if (grossSales === 0 && orders.length > 0) {
-      grossSales = orders.reduce((sum, o) => sum + (o.subtotal || 0), 0);
-    }
-
-    // 3. Returns in period
+    // 4. Returns in period
     const returnRequests = await this.returnRequestRepo.model
       .find({
         sellingEntityId: entityId,
@@ -418,18 +585,50 @@ export class AdminPayoutService {
       .lean()
       .exec();
 
-    const refundsCount = returnRequests.length;
-    if (totalRefundedAmount === 0 && returnRequests.length > 0) {
-      totalRefundedAmount = returnRequests.reduce(
-        (sum, r) => sum + (r.refundAmount || 0),
-        0,
+    const refundsCount = returnRequests.filter(
+      (r) => r.status === ReturnStatusEnum.REFUNDED,
+    ).length;
+
+    let totalRefundedAmount = round2(
+      returnRequests
+        .filter((r) => r.status === ReturnStatusEnum.REFUNDED)
+        .reduce((sum, r) => sum + (r.refundAmount || 0), 0),
+    );
+
+    // Fallback: If no return requests found in collection, check REFUND_DEBIT ledger entries
+    if (totalRefundedAmount === 0) {
+      const ledgerRefundDebits = ledgerEntries.filter(
+        (e) => e.entryType === LedgerMovementTypeEnum.REFUND_DEBIT,
       );
+      if (ledgerRefundDebits.length > 0) {
+        totalRefundedAmount = round2(
+          ledgerRefundDebits.reduce((sum, e) => sum + Math.abs(e.amount || 0), 0),
+        );
+      }
     }
 
-    const netVendorEarnings = Math.max(
-      0,
-      Math.round((grossSales - platformFees - totalRefundedAmount) * 100) / 100,
+    // 5. Merchant Economic Net Entitlement (Model A: Delivered Sales - Refunds - Settled Platform Fees)
+    // Unclamped signed figure to preserve fail-visible reconciliation
+    const netVendorEarnings = round2(
+      deliveredSales - totalRefundedAmount - settledPlatformFees,
     );
+
+    // 6. Fail-Visible Order-Level Reconciliation
+    const reconciliation = this.reconcilePeriodOrders(
+      orders,
+      ledgerEntries,
+      returnRequests,
+    );
+
+    // 7. Authoritative Wallet Balance (reusing SellerPayoutService if available)
+    let walletSummary: any = undefined;
+    if (this.sellerPayoutService) {
+      try {
+        walletSummary = await this.sellerPayoutService.getWalletBalance(entityId);
+      } catch (err: any) {
+        this.logger.warn(`Could not load live wallet summary: ${err?.message}`);
+      }
+    }
 
     return {
       sellingEntityId: entityId.toString(),
@@ -438,19 +637,195 @@ export class AdminPayoutService {
       period,
       startDate: start.toISOString(),
       endDate: end.toISOString(),
-      grossSales: Math.round(grossSales * 100) / 100,
-      platformFees: Math.round(platformFees * 100) / 100,
-      totalRefundedAmount: Math.round(totalRefundedAmount * 100) / 100,
+      grossSales: grossCommittedSales,
+      platformFees: settledPlatformFees,
+      totalRefundedAmount,
       netVendorEarnings,
       completedOrdersCount,
-      refundsCount,
+      refundsCount: refundsCount || returnRequests.length,
       totalOrdersCount,
       orders: orders.map((o) => ({
         entityOrderId: o._id.toString(),
         subtotal: o.subtotal || 0,
         status: o.status,
         createdAt: (o as any).createdAt ? new Date((o as any).createdAt).toISOString() : '',
+        paymentMethod: (o as any).paymentMethod,
       })),
+      grossCommittedSales,
+      deliveredSales,
+      deliveredCodSales,
+      deliveredOnlineSales,
+      merchantEconomicEntitlement: netVendorEarnings,
+      reconciliation,
+      walletSummary,
+    };
+  }
+
+  /**
+   * Fail-visible order-level double-entry reconciliation engine
+   */
+  public reconcilePeriodOrders(
+    orders: any[],
+    ledgerEntries: any[],
+    returnRequests: any[],
+  ) {
+    const discrepancies: Array<{
+      orderId?: string;
+      entityOrderId?: string;
+      code: string;
+      message: string;
+      severity: 'CRITICAL' | 'WARNING';
+    }> = [];
+    const epsilon = 0.005;
+    const round2 = (val: number) => Math.round(val * 100) / 100;
+
+    for (const o of orders) {
+      if (o.status === EntityOrderStatusEnum.CANCELLED) {
+        continue;
+      }
+
+      const orderIdStr = o._id.toString();
+      const isCOD =
+        (o as any).paymentMethod === PaymentMethodEnum.COD ||
+        (o as any).paymentMethod === 'COD';
+      const effectiveSubtotal = round2(
+        (o.subtotal || 0) - (o.discountAmount || 0),
+      );
+
+      const credits = ledgerEntries.filter(
+        (e) =>
+          e.entityOrderId?.toString() === orderIdStr &&
+          e.entryType === LedgerMovementTypeEnum.ORDER_CREDIT,
+      );
+      const feeDebits = ledgerEntries.filter(
+        (e) =>
+          e.entityOrderId?.toString() === orderIdStr &&
+          e.entryType === LedgerMovementTypeEnum.PLATFORM_FEE_DEBIT &&
+          (e.type === LedgerEntryTypeEnum.DEBIT || (e.amount || 0) < 0),
+      );
+
+      // Multiplicity
+      if (credits.length > 1) {
+        discrepancies.push({
+          orderId: o.mainOrderId?.toString(),
+          entityOrderId: orderIdStr,
+          code: 'DUPLICATE_ORDER_CREDIT',
+          message: `Found ${credits.length} ORDER_CREDIT entries for order`,
+          severity: 'CRITICAL',
+        });
+      }
+      if (feeDebits.length > 1) {
+        discrepancies.push({
+          orderId: o.mainOrderId?.toString(),
+          entityOrderId: orderIdStr,
+          code: 'DUPLICATE_COMMISSION_DEBIT',
+          message: `Found ${feeDebits.length} PLATFORM_FEE_DEBIT entries for order`,
+          severity: 'CRITICAL',
+        });
+      }
+
+      // Missing entries
+      if (!isCOD && credits.length === 0) {
+        discrepancies.push({
+          orderId: o.mainOrderId?.toString(),
+          entityOrderId: orderIdStr,
+          code: 'MISSING_ORDER_CREDIT',
+          message: `Online order missing ORDER_CREDIT entry`,
+          severity: 'CRITICAL',
+        });
+      }
+      if (feeDebits.length === 0) {
+        discrepancies.push({
+          orderId: o.mainOrderId?.toString(),
+          entityOrderId: orderIdStr,
+          code: 'MISSING_COMMISSION_DEBIT',
+          message: `Order missing PLATFORM_FEE_DEBIT commission entry`,
+          severity: 'CRITICAL',
+        });
+      }
+
+      // Conservation invariants
+      const creditSum = round2(
+        credits.reduce((s, c) => s + Math.abs(c.amount || 0), 0),
+      );
+      const feeSum = round2(
+        feeDebits.reduce((s, f) => s + Math.abs(f.amount || 0), 0),
+      );
+
+      if (!isCOD) {
+        if (credits.length > 0 && feeDebits.length > 0) {
+          if (Math.abs(creditSum + feeSum - effectiveSubtotal) > epsilon) {
+            discrepancies.push({
+              orderId: o.mainOrderId?.toString(),
+              entityOrderId: orderIdStr,
+              code: 'ONLINE_CONSERVATION_MISMATCH',
+              message: `Conservation violation: credit (${creditSum}) + fee (${feeSum}) !== subtotal (${effectiveSubtotal})`,
+              severity: 'CRITICAL',
+            });
+          }
+        }
+      } else {
+        if (creditSum !== 0) {
+          discrepancies.push({
+            orderId: o.mainOrderId?.toString(),
+            entityOrderId: orderIdStr,
+            code: 'COD_CREDIT_NON_ZERO',
+            message: `COD order credit must be 0, found ${creditSum}`,
+            severity: 'CRITICAL',
+          });
+        }
+      }
+
+      // Refund and Reversals
+      const orderReturns = returnRequests.filter(
+        (r) =>
+          r.entityOrderId?.toString() === orderIdStr &&
+          r.status === ReturnStatusEnum.REFUNDED,
+      );
+      for (const ret of orderReturns) {
+        const retIdStr = ret._id.toString();
+        const refundDebit = ledgerEntries.find(
+          (e) =>
+            e.reference === `REFUND-${retIdStr}` &&
+            e.entryType === LedgerMovementTypeEnum.REFUND_DEBIT,
+        );
+        const feeReversal = ledgerEntries.find(
+          (e) =>
+            e.reference === `REFUND-COMMISSION-${retIdStr}` &&
+            e.type === LedgerEntryTypeEnum.CREDIT,
+        );
+
+        if (!refundDebit) {
+          discrepancies.push({
+            orderId: o.mainOrderId?.toString(),
+            entityOrderId: orderIdStr,
+            code: 'MISSING_REFUND_DEBIT',
+            message: `Missing REFUND_DEBIT for refunded return ${retIdStr}`,
+            severity: 'CRITICAL',
+          });
+        }
+
+        const refAmt = round2(Math.abs(refundDebit?.amount || 0));
+        const revAmt = round2(feeReversal?.amount || 0);
+        const totalRefund = round2(ret.refundAmount || 0);
+
+        if (refundDebit && Math.abs(refAmt + revAmt - totalRefund) > epsilon) {
+          discrepancies.push({
+            orderId: o.mainOrderId?.toString(),
+            entityOrderId: orderIdStr,
+            code: 'REFUND_DECOMPOSITION_MISMATCH',
+            message: `Refund partition mismatch: seller deduction (${refAmt}) + comm reversal (${revAmt}) !== refundAmount (${totalRefund})`,
+            severity: 'CRITICAL',
+          });
+        }
+      }
+    }
+
+    return {
+      isBalanced:
+        discrepancies.filter((d) => d.severity === 'CRITICAL').length === 0,
+      totalOrdersAudited: orders.length,
+      discrepancies,
     };
   }
 
@@ -641,13 +1016,19 @@ export class AdminPayoutService {
     const fullData = await this.getFullVendorReportAndAnalytics(entityIdOrStr, query);
     const { financialSummary, periodReport, decisionAnalytics } = fullData;
 
+    const escapeCsvCell = (val: unknown): string => {
+      const str = String(val ?? '');
+      const neutralized = /^\s*[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+      return `"${neutralized.replace(/"/g, '""')}"`;
+    };
+
     const rows: string[] = [];
     // UTF-8 BOM for Arabic Excel support
     const BOM = '\uFEFF';
 
     rows.push('تقرير التسويات المالية وتحليلات الأداء للتاجر');
-    rows.push(`اسم المتجر / الكيان,${financialSummary.tradeName}`);
-    rows.push(`معرف الكيان,${financialSummary.sellingEntityId}`);
+    rows.push(`اسم المتجر / الكيان,${escapeCsvCell(financialSummary.tradeName)}`);
+    rows.push(`معرف الكيان,${escapeCsvCell(financialSummary.sellingEntityId)}`);
     rows.push(`العملة,ج.م (EGP)`);
     rows.push(`الفترة المحددة,${periodReport.period}`);
     rows.push(`من تاريخ,${periodReport.startDate}`);
@@ -683,11 +1064,212 @@ export class AdminPayoutService {
     rows.push('معرف الطلب,المبلغ (ج.م),الحالة,تاريخ الطلب');
     for (const order of periodReport.orders) {
       rows.push(
-        `"${order.entityOrderId}",${order.subtotal},"${order.status}","${order.createdAt}"`,
+        `${escapeCsvCell(order.entityOrderId)},${order.subtotal},${escapeCsvCell(order.status)},${escapeCsvCell(order.createdAt)}`,
       );
     }
 
     return BOM + rows.join('\r\n');
+  }
+
+  private shapeArabicForPdf(text: string): string {
+    if (!text || !/[\u0600-\u06FF]/.test(text)) return text;
+    try {
+      const reshaped = ArabicReshaper.convertArabic(text);
+      const bidi = bidiFactory();
+      const firstStrong = /[\u0600-\u06FF]|[A-Za-z]/.exec(reshaped);
+      const baseDir = firstStrong && /[\u0600-\u06FF]/.test(firstStrong[0]) ? 'rtl' : 'ltr';
+      const levels = bidi.getEmbeddingLevels(reshaped, baseDir);
+      const flips = bidi.getReorderSegments(reshaped, levels);
+      const chars = [...reshaped];
+      for (const [start, end] of flips) {
+        let i = start;
+        let j = end;
+        while (i < j) {
+          const tmp = chars[i];
+          chars[i] = chars[j];
+          chars[j] = tmp;
+          i++;
+          j--;
+        }
+      }
+      return chars.join('');
+    } catch {
+      return text;
+    }
+  }
+
+  /**
+   * Generate a PDF binary buffer for the vendor financial report.
+   * Reuses getFullVendorReportAndAnalytics so totals and filters match CSV/JSON.
+   */
+  async generateVendorReportPdf(
+    entityIdOrStr: string | Types.ObjectId,
+    query: {
+      period?: string;
+      startDate?: string;
+      endDate?: string;
+    },
+  ): Promise<Buffer> {
+    const fullData = await this.getFullVendorReportAndAnalytics(entityIdOrStr, query);
+    const { financialSummary, periodReport, decisionAnalytics } = fullData;
+
+    return await new Promise<Buffer>((resolve, reject) => {
+      const doc = new PDFDocument({ size: 'A4', margin: 40, bufferPages: true });
+      const candidateFonts = [
+        process.env.PDF_ARABIC_FONT_PATH,
+        'C:\\Windows\\Fonts\\arial.ttf',
+        '/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf',
+        '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+      ].filter((p): p is string => Boolean(p));
+      const arabicFontPath = candidateFonts.find((p) => fs.existsSync(p));
+      const hasArabicText = /[\u0600-\u06FF]/.test(financialSummary.tradeName || '');
+      if (!arabicFontPath && hasArabicText) {
+        reject(new Error('Arabic font not found. Set PDF_ARABIC_FONT_PATH to a valid Arabic-capable TTF/OTF font.'));
+        return;
+      }
+      if (arabicFontPath) {
+        doc.registerFont('ArabicFont', arabicFontPath);
+      }
+      const regularFont = arabicFontPath ? 'ArabicFont' : 'Helvetica';
+      const boldFont = arabicFontPath ? 'ArabicFont' : 'Helvetica-Bold';
+      const chunks: Buffer[] = [];
+      doc.on('data', (chunk: Buffer) => chunks.push(chunk));
+      doc.on('end', () => resolve(Buffer.concat(chunks)));
+      doc.on('error', (err: Error) => reject(err));
+
+      const pageWidth = doc.page.width - 80;
+      const drawTableRow = (
+        cols: { text: string; width: number; align?: 'left' | 'right' }[],
+        y: number,
+        isHeader = false,
+        shaded = false,
+      ) => {
+        const rowHeight = 20;
+        if (isHeader) {
+          doc.rect(40, y, pageWidth, rowHeight).fill('#1e293b');
+          doc.fillColor('#ffffff').font(boldFont).fontSize(9);
+        } else {
+          if (shaded) {
+            doc.rect(40, y, pageWidth, rowHeight).fill('#f8fafc');
+          }
+          doc.fillColor('#0f172a').font(regularFont).fontSize(9);
+        }
+        let x = 45;
+        for (const col of cols) {
+          doc.text(this.shapeArabicForPdf(col.text), x, y + 6, {
+            width: col.width - 10,
+            align: col.align || 'left',
+            ellipsis: true,
+            lineBreak: false,
+          });
+          x += col.width;
+        }
+        return y + rowHeight;
+      };
+
+      // Header
+      doc.font(boldFont).fontSize(16).fillColor('#0f172a')
+        .text('Vendor Financial & Analytics Report', 40, 40);
+      doc.font(regularFont).fontSize(9).fillColor('#475569')
+        .text(`Trade Name: ${this.shapeArabicForPdf(financialSummary.tradeName)}`, 40, 64, {
+          width: pageWidth,
+          lineBreak: false,
+          ellipsis: true,
+        })
+        .text(`Selling Entity ID: ${financialSummary.sellingEntityId}`)
+        .text(`Period: ${periodReport.period} (${periodReport.startDate} -> ${periodReport.endDate})`)
+        .text(`Currency: EGP | Generated At: ${new Date().toISOString()}`);
+
+      let y = doc.y + 14;
+
+      // Period Financial Summary
+      doc.font('Helvetica-Bold').fontSize(11).fillColor('#0f172a').text('Period Financial Summary', 40, y);
+      y = doc.y + 6;
+      y = drawTableRow([{ text: 'Metric', width: 320 }, { text: 'Value', width: pageWidth - 320, align: 'right' }], y, true);
+      const periodRows: [string, string][] = [
+        ['Gross Sales', `${periodReport.grossSales} EGP`],
+        ['Platform Fees', `${periodReport.platformFees} EGP`],
+        ['Refunds', `${periodReport.totalRefundedAmount} EGP`],
+        ['Net Vendor Earnings', `${periodReport.netVendorEarnings} EGP`],
+        ['Completed Orders', `${periodReport.completedOrdersCount}`],
+        ['Refunds Count', `${periodReport.refundsCount}`],
+        ['Total Orders', `${periodReport.totalOrdersCount}`],
+      ];
+      periodRows.forEach(([k, v], idx) => {
+        y = drawTableRow([{ text: k, width: 320 }, { text: v, width: pageWidth - 320, align: 'right' }], y, false, idx % 2 === 1);
+      });
+
+      y += 14;
+      doc.font('Helvetica-Bold').fontSize(11).fillColor('#0f172a').text('Overall Ledger Summary', 40, y);
+      y = doc.y + 6;
+      y = drawTableRow([{ text: 'Ledger Account', width: 320 }, { text: 'Balance', width: pageWidth - 320, align: 'right' }], y, true);
+      const ledgerRows: [string, string][] = [
+        ['Total Gross Sales', `${financialSummary.summary.totalGrossSales} EGP`],
+        ['Total Platform Fees', `${financialSummary.summary.totalPlatformFees} EGP`],
+        ['Held Escrow Balance', `${financialSummary.summary.heldEscrowBalance} EGP`],
+        ['Available Payout Balance', `${financialSummary.summary.availablePayoutBalance} EGP`],
+        ['Total Payout Debits', `${financialSummary.summary.totalPayoutDebits} EGP`],
+        ['Outstanding COD Debt', `${financialSummary.summary.outstandingCodDebt} EGP`],
+      ];
+      ledgerRows.forEach(([k, v], idx) => {
+        y = drawTableRow([{ text: k, width: 320 }, { text: v, width: pageWidth - 320, align: 'right' }], y, false, idx % 2 === 1);
+      });
+
+      y += 14;
+      doc.font('Helvetica-Bold').fontSize(11).fillColor('#0f172a').text('Decision Analytics', 40, y);
+      y = doc.y + 4;
+      doc.font('Helvetica').fontSize(9).fillColor('#334155')
+        .text(`Return Rate: ${decisionAnalytics.returnRate.ratePercentage}% (${decisionAnalytics.returnRate.decision})`)
+        .text(`COD Debt: ${decisionAnalytics.codDebt.outstandingCodDebt} EGP (${decisionAnalytics.codDebt.decision})`)
+        .text(`Fulfillment Velocity: ${decisionAnalytics.fulfillmentVelocity.averageDeliveryHours} hrs (${decisionAnalytics.fulfillmentVelocity.decision})`);
+
+      // Period Orders Table
+      y = doc.y + 14;
+      if (y > doc.page.height - 100) {
+        doc.addPage();
+        y = 40;
+      }
+      doc.font('Helvetica-Bold').fontSize(11).fillColor('#0f172a').text('Period Orders', 40, y);
+      y = doc.y + 6;
+      const orderCols = (o: any) => [
+        { text: String(o.entityOrderId), width: 170 },
+        { text: `${o.subtotal} EGP`, width: 95, align: 'right' as const },
+        { text: String(o.status), width: 105 },
+        { text: String(o.createdAt), width: pageWidth - 370 },
+      ];
+      const orderHeader = [
+        { text: 'Order ID', width: 170 },
+        { text: 'Amount', width: 95, align: 'right' as const },
+        { text: 'Status', width: 105 },
+        { text: 'Created At', width: pageWidth - 370 },
+      ];
+      y = drawTableRow(orderHeader, y, true);
+      if (periodReport.orders.length === 0) {
+        y = drawTableRow([{ text: 'No orders in selected period', width: pageWidth }], y, false, false);
+      } else {
+        periodReport.orders.forEach((order, idx) => {
+          if (y > doc.page.height - 60) {
+            doc.addPage();
+            y = drawTableRow(orderHeader, 40, true);
+          }
+          y = drawTableRow(orderCols(order), y, false, idx % 2 === 1);
+        });
+      }
+
+      // Page numbers
+      const range = doc.bufferedPageRange();
+      for (let i = 0; i < range.count; i++) {
+        doc.switchToPage(i);
+        doc.font('Helvetica').fontSize(8).fillColor('#64748b')
+          .text(`Page ${i + 1} of ${range.count}`, 40, doc.page.height - 30, {
+            width: pageWidth,
+            align: 'center',
+            lineBreak: false,
+          });
+      }
+
+      doc.end();
+    });
   }
 }
 

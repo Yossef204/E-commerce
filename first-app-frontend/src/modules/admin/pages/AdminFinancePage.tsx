@@ -47,6 +47,8 @@ export const AdminFinancePage: React.FC = () => {
     return new Date().toISOString().split('T')[0];
   });
   const [isDownloadingCsv, setIsDownloadingCsv] = useState(false);
+  const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
 
   // 1. Fetch Escrow Ledgers
   const { data: escrows = [], isLoading: isLoadingEscrows } = useQuery<EscrowLedgerItem[]>({
@@ -75,6 +77,7 @@ export const AdminFinancePage: React.FC = () => {
   const {
     data: reportData,
     isLoading: isLoadingReport,
+    isError: isReportError,
     refetch: refetchReport,
   } = useQuery<VendorReportFullData>({
     queryKey: [
@@ -117,24 +120,120 @@ export const AdminFinancePage: React.FC = () => {
     },
   });
 
+  // 5. Fetch Canonical Payout Requests (Modern Engine)
+  const {
+    data: payoutRequests = [],
+    isLoading: isLoadingPayoutRequests,
+    refetch: refetchPayoutRequests,
+  } = useQuery<any[]>({
+    queryKey: ['adminAllPayoutRequests'],
+    queryFn: () => adminApi.getAllPayoutRequests(),
+  });
+
+  const processPayoutRequestMutation = useMutation({
+    mutationFn: ({
+      id,
+      action,
+      notes,
+    }: {
+      id: string;
+      action: 'APPROVE' | 'REJECT';
+      notes?: string;
+    }) => adminApi.processPayoutRequest(id, action, notes),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['adminAllPayoutRequests'] });
+      queryClient.invalidateQueries({ queryKey: ['adminEscrowLedgers'] });
+      if (selectedEntityId) {
+        refetchSummary();
+        refetchReport();
+      }
+    },
+  });
+
+  const handleApprovePayout = (id: string) => {
+    if (window.confirm('هل أنت متأكد من رغبتك في اعتماد طلب السحب وصرفه عبر Paymob Send؟')) {
+      processPayoutRequestMutation.mutate({ id, action: 'APPROVE' });
+    }
+  };
+
+  const handleRejectPayout = (id: string) => {
+    const reason = window.prompt('أدخل سبب رفض طلب السحب وإعادة الرصيد للمحفظة:') || undefined;
+    processPayoutRequestMutation.mutate({ id, action: 'REJECT', notes: reason });
+  };
+
   const handleDownloadCsv = async () => {
-    if (!selectedEntityId) return;
+    if (!selectedEntityId || isDownloadingCsv) return;
     try {
+      setDownloadError(null);
       setIsDownloadingCsv(true);
       await adminApi.downloadVendorReportCsv(selectedEntityId, {
         period: selectedPeriod,
         startDate: selectedPeriod === 'custom' ? customStartDate : undefined,
         endDate: selectedPeriod === 'custom' ? customEndDate : undefined,
       });
-    } catch (err) {
-      console.error('Failed to download CSV report', err);
+    } catch {
+      setDownloadError('تعذر تحميل ملف CSV. يرجى المحاولة مرة أخرى.');
     } finally {
       setIsDownloadingCsv(false);
     }
   };
 
-  const handlePrintPdf = () => {
-    window.print();
+  const handlePrintPdf = async () => {
+    if (!selectedEntityId || isDownloadingPdf) return;
+    try {
+      setDownloadError(null);
+      setIsDownloadingPdf(true);
+      await adminApi.downloadVendorReportPdf(selectedEntityId, {
+        period: selectedPeriod,
+        startDate: selectedPeriod === 'custom' ? customStartDate : undefined,
+        endDate: selectedPeriod === 'custom' ? customEndDate : undefined,
+      });
+    } catch {
+      setDownloadError('تعذر تحميل ملف PDF. يرجى المحاولة مرة أخرى.');
+    } finally {
+      setIsDownloadingPdf(false);
+    }
+  };
+
+  const getPayoutRequestStatusBadge = (status: string) => {
+    switch (status) {
+      case 'PENDING':
+        return (
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
+            <Clock className="w-3.5 h-3.5" /> قيد المراجعة (PENDING)
+          </span>
+        );
+      case 'PROCESSING':
+        return (
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-blue-50 text-blue-700 border border-blue-200">
+            <Loader2 className="w-3.5 h-3.5 animate-spin" /> جاري الصرف (PROCESSING)
+          </span>
+        );
+      case 'COMPLETED':
+        return (
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+            <CheckCircle2 className="w-3.5 h-3.5" /> تم الصرف (COMPLETED)
+          </span>
+        );
+      case 'REJECTED':
+        return (
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-red-50 text-red-700 border border-red-200">
+            <AlertCircle className="w-3.5 h-3.5" /> مرفوض (REJECTED)
+          </span>
+        );
+      case 'FAILED':
+        return (
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-rose-50 text-rose-700 border border-rose-200">
+            <AlertTriangle className="w-3.5 h-3.5" /> فشل التحويل (FAILED)
+          </span>
+        );
+      default:
+        return (
+          <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-slate-100 text-slate-600 border border-slate-200">
+            {status}
+          </span>
+        );
+    }
   };
 
   const getEscrowStatusBadge = (status: string) => {
@@ -299,6 +398,113 @@ export const AdminFinancePage: React.FC = () => {
       {/* TAB 2: VENDOR PAYOUTS & SUMMARIES */}
       {activeTab === 'PAYOUTS' && (
         <div className="space-y-6">
+          {/* Canonical Payout Requests Queue (Paymob Send & Automated Disbursement) */}
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="font-bold text-slate-900 text-base flex items-center gap-2">
+                  <Send className="w-5 h-5 text-indigo-600" />
+                  <span>طلبات سحب التجار والتحويلات البنكية (Paymob Send Disbursement)</span>
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  اعتماد طلبات السحب وصرفها فورياً عبر المحافظ الإلكترونية (فودافون كاش)، التحويل البنكي، أو إنستاباي.
+                </p>
+              </div>
+              <button
+                onClick={() => refetchPayoutRequests()}
+                disabled={isLoadingPayoutRequests}
+                className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-lg transition-all"
+              >
+                تحديث الطلبات
+              </button>
+            </div>
+
+            {isLoadingPayoutRequests ? (
+              <div className="p-8 text-center flex flex-col items-center justify-center">
+                <Loader2 className="w-6 h-6 animate-spin text-indigo-600 mb-2" />
+                <span className="text-xs text-slate-500 font-bold">جاري تحميل طلبات السحب...</span>
+              </div>
+            ) : payoutRequests.length === 0 ? (
+              <div className="p-8 text-center text-slate-400 text-xs font-bold border border-dashed border-slate-200 rounded-xl">
+                لا توجد طلبات سحب معلقة حالياً في المنصة.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-right text-xs">
+                  <thead className="bg-slate-50 text-slate-500 font-bold border-b border-slate-200">
+                    <tr>
+                      <th className="py-3 px-4">رقم الطلب</th>
+                      <th className="py-3 px-4">الكيان التجاري</th>
+                      <th className="py-3 px-4">المبلغ</th>
+                      <th className="py-3 px-4">وسيلة التحويل</th>
+                      <th className="py-3 px-4">الحالة</th>
+                      <th className="py-3 px-4">المرجع البنكي</th>
+                      <th className="py-3 px-4">تاريخ الطلب</th>
+                      <th className="py-3 px-4 text-center">الإجراءات</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 font-medium">
+                    {payoutRequests.map((reqItem) => (
+                      <tr key={reqItem._id} className="hover:bg-slate-50">
+                        <td className="py-3 px-4 font-mono font-bold text-slate-900">
+                          #{reqItem._id?.substring(0, 8)}...
+                        </td>
+                        <td className="py-3 px-4 font-bold text-slate-800">
+                          {reqItem.sellingEntityId?.tradeName ||
+                            reqItem.sellingEntityId?.name ||
+                            (typeof reqItem.sellingEntityId === 'string'
+                              ? reqItem.sellingEntityId.substring(0, 8) + '...'
+                              : 'كيان تجاري')}
+                        </td>
+                        <td className="py-3 px-4 font-bold text-emerald-600">
+                          {reqItem.amount?.toLocaleString()} ج.م
+                        </td>
+                        <td className="py-3 px-4">
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700">
+                            {reqItem.method || reqItem.providerMethod || 'تحويل بنكي'}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4">
+                          {getPayoutRequestStatusBadge(reqItem.status)}
+                        </td>
+                        <td className="py-3 px-4 font-mono text-[11px] text-slate-500">
+                          {reqItem.providerTransactionId || reqItem.clientReferenceId || '-'}
+                        </td>
+                        <td className="py-3 px-4 text-slate-500 text-[11px]">
+                          {reqItem.createdAt
+                            ? new Date(reqItem.createdAt).toLocaleString('ar-EG')
+                            : '-'}
+                        </td>
+                        <td className="py-3 px-4 text-center">
+                          {reqItem.status === 'PENDING' ? (
+                            <div className="flex items-center justify-center gap-1.5">
+                              <button
+                                onClick={() => handleApprovePayout(reqItem._id)}
+                                disabled={processPayoutRequestMutation.isPending}
+                                className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[10px] font-bold shadow-sm transition-all"
+                              >
+                                اعتماد وصرف
+                              </button>
+                              <button
+                                onClick={() => handleRejectPayout(reqItem._id)}
+                                disabled={processPayoutRequestMutation.isPending}
+                                className="px-2.5 py-1 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 rounded-lg text-[10px] font-bold transition-all"
+                              >
+                                رفض
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="text-slate-400 text-[11px]">-</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
           <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm space-y-4">
             <h3 className="font-bold text-slate-900 text-base flex items-center gap-2">
               <DollarSign className="w-5 h-5 text-amber-500" />
@@ -481,9 +687,14 @@ export const AdminFinancePage: React.FC = () => {
 
                   <button
                     onClick={handlePrintPdf}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs transition-all shadow-sm"
+                    disabled={isDownloadingPdf}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs transition-all shadow-sm disabled:opacity-50"
                   >
-                    <Printer className="w-4 h-4" />
+                    {isDownloadingPdf ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Printer className="w-4 h-4" />
+                    )}
                     <span>طباعة PDF</span>
                   </button>
                 </div>
@@ -557,7 +768,14 @@ export const AdminFinancePage: React.FC = () => {
                     <input
                       type="date"
                       value={customStartDate}
-                      onChange={(e) => setCustomStartDate(e.target.value)}
+                      max={customEndDate}
+                      onChange={(e) => {
+                        const nextStart = e.target.value;
+                        setCustomStartDate(nextStart);
+                        if (nextStart && customEndDate && nextStart > customEndDate) {
+                          setCustomEndDate(nextStart);
+                        }
+                      }}
                       className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800"
                     />
                   </div>
@@ -566,7 +784,14 @@ export const AdminFinancePage: React.FC = () => {
                     <input
                       type="date"
                       value={customEndDate}
-                      onChange={(e) => setCustomEndDate(e.target.value)}
+                      min={customStartDate}
+                      onChange={(e) => {
+                        const nextEnd = e.target.value;
+                        setCustomEndDate(nextEnd);
+                        if (nextEnd && customStartDate && nextEnd < customStartDate) {
+                          setCustomStartDate(nextEnd);
+                        }
+                      }}
                       className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800"
                     />
                   </div>
@@ -574,6 +799,18 @@ export const AdminFinancePage: React.FC = () => {
               )}
             </div>
           </div>
+
+          {downloadError && (
+            <div className="bg-rose-50 border border-rose-200 text-rose-700 rounded-xl px-4 py-3 text-xs font-bold flex items-center justify-between">
+              <span>{downloadError}</span>
+              <button
+                onClick={() => setDownloadError(null)}
+                className="text-rose-500 hover:text-rose-700 underline"
+              >
+                إغلاق
+              </button>
+            </div>
+          )}
 
           {!selectedEntityId ? (
             <div className="bg-white rounded-2xl p-12 text-center text-slate-400 text-xs font-bold border border-slate-200">
@@ -583,6 +820,19 @@ export const AdminFinancePage: React.FC = () => {
             <div className="bg-white rounded-2xl p-12 text-center flex flex-col items-center justify-center border border-slate-200">
               <Loader2 className="w-8 h-8 animate-spin text-indigo-600 mb-2" />
               <span className="text-xs font-bold text-slate-500">جاري تجميع بيانات التقرير والتحليلات الذكية...</span>
+            </div>
+          ) : isReportError ? (
+            <div className="bg-white rounded-2xl p-12 text-center flex flex-col items-center justify-center border border-rose-200">
+              <AlertTriangle className="w-8 h-8 text-rose-500 mb-2" />
+              <span className="text-xs font-bold text-rose-700 mb-3">
+                تعذر تحميل التقرير المالي. يرجى المحاولة مرة أخرى.
+              </span>
+              <button
+                onClick={() => refetchReport()}
+                className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs transition-all"
+              >
+                إعادة المحاولة
+              </button>
             </div>
           ) : reportData ? (
             <div className="space-y-6">

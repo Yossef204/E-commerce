@@ -13,7 +13,7 @@ import {
 export interface PendingQueueFilter {
   ownerType?: VerificationOwnerTypeEnum;
   documentType?: VerificationDocumentTypeEnum;
-  status?: VerificationDocumentStatusEnum;
+  status?: VerificationDocumentStatusEnum | string;
   page?: number;
   limit?: number;
 }
@@ -162,8 +162,13 @@ export class VerificationDocumentRepo extends AbstractRepo<TVerificationDocument
 
     const query: any = {
       isLatest: true,
-      status: filter.status || VerificationDocumentStatusEnum.PENDING_REVIEW,
     };
+
+    if (filter.status && filter.status !== 'ALL') {
+      query.status = filter.status;
+    } else if (!filter.status) {
+      query.status = VerificationDocumentStatusEnum.PENDING_REVIEW;
+    }
 
     if (filter.ownerType) {
       query.ownerType = filter.ownerType;

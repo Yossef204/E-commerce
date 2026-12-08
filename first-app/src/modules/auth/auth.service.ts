@@ -13,7 +13,7 @@ import * as bcrypt from 'bcrypt';
 import * as crypto from 'crypto';
 import { Connection } from 'mongoose';
 import { InjectConnection } from '@nestjs/mongoose';
-import { runSafeTransaction } from '../../common/utils/transaction.util';
+import { runSafeTransaction, getTopologyDescription } from '../../common/utils/transaction.util';
 import {
   CACHE_SERVICE,
   ICacheService,
@@ -50,6 +50,18 @@ import {
   getCachedTokenVersion,
 } from '../../common/utils/token-version.util';
 import { Types } from 'mongoose';
+import { escapeRegExp } from '../../common/utils/regex.util';
+import { validateAndExtractS3Key } from '../../common/utils/s3-key.util';
+import { VerificationDocumentRepo } from '../../models/verification-document/verification-document.repository';
+import {
+  VerificationDocumentTypeEnum,
+  VerificationOwnerTypeEnum,
+  VerificationDocumentStatusEnum,
+} from '../../models/verification-document/verification-document.schema';
+import { FileUploadsService } from '../../shared/file-uploads/file-uploads.service';
+import { AuditService } from '../audit/audit.service';
+import { EventEmitter2 } from '@nestjs/event-emitter';
+import { AuditActionEnum } from '../../common/enums/audit-action.enum';
 
 @Injectable()
 export class AuthService {
@@ -66,7 +78,49 @@ export class AuthService {
     private readonly sellingEntityRepo: SellingEntityRepo,
     @Inject(CACHE_SERVICE) private readonly cacheService: ICacheService,
     @Optional() @InjectConnection() private readonly connection?: Connection,
+    @Optional() private readonly verificationDocumentRepo?: VerificationDocumentRepo,
+    @Optional() private readonly fileUploadsService?: FileUploadsService,
+    @Optional() private readonly auditService?: AuditService,
+    @Optional() private readonly eventEmitter?: EventEmitter2,
   ) {}
+
+  public async recordSecurityAudit(payload: {
+    actorId?: string | null;
+    actorType?: 'USER' | 'SYSTEM' | 'WEBHOOK' | 'ANONYMOUS';
+    action: AuditActionEnum;
+    targetEntity: string;
+    targetId: string;
+    newState?: Record<string, any>;
+    previousState?: Record<string, any>;
+    ipAddress?: string;
+    sellingEntityId?: string | null;
+    tenantScope?: string;
+    correlationId?: string;
+  }): Promise<void> {
+    try {
+      if (this.auditService) {
+        await this.auditService.logAction(payload);
+      } else if (this.eventEmitter) {
+        this.eventEmitter.emit('audit.log', {
+          actorId: payload.actorId,
+          action: payload.action,
+          targetEntity: payload.targetEntity,
+          targetId: payload.targetId,
+          previousState: payload.previousState,
+          newState: payload.newState,
+          ipAddress: payload.ipAddress,
+          options: {
+            actorType: payload.actorType,
+            sellingEntityId: payload.sellingEntityId,
+            tenantScope: payload.tenantScope,
+            correlationId: payload.correlationId,
+          },
+        });
+      }
+    } catch (err: any) {
+      this.logger.warn(`Failed to record security audit [${payload.action}]: ${err?.message}`);
+    }
+  }
 
   async getUserTokenVersion(userId: string): Promise<number> {
     if (!userId) {
@@ -316,141 +370,253 @@ export class AuthService {
   }
 
   async registerSeller(dto: RegisterSellerAuthDto) {
-    const {
-      userName,
-      email,
-      password,
-      phoneNumber,
-      role,
-      storeName,
-      description,
-      taxOrCommercialNumber,
-      documentUrl,
-      gender,
-    } = dto;
+    this.logger.debug(
+      `[REGISTER_SELLER_SERVICE] Step 1: Starting registration for email="${dto.email}", userName="${dto.userName}", storeName="${dto.storeName}", role="${dto.role}"`,
+    );
 
-    // 1. فحص عدم تكرار البريد التجاري
-    const existingUser = await this.userRepo.getOne({
-      email: email.toLowerCase(),
-    });
-    if (existingUser) {
-      throw new ConflictException('البريد الإلكتروني مستخدم بالفعل');
+    try {
+      const {
+        userName,
+        email,
+        password,
+        phoneNumber,
+        role,
+        storeName,
+        description,
+        taxOrCommercialNumber,
+        gender,
+      } = dto;
+
+      const trimmedStoreName = (
+        storeName ||
+        (dto as any).tradeName ||
+        (dto as any).legalName ||
+        (dto as any).companyLegalName ||
+        ''
+      ).trim();
+      const effectivePhone = (phoneNumber || (dto as any).phone || '').toString().trim();
+      const effectiveAddress = (dto as any).address || description || null;
+      const effectiveTax = (
+        taxOrCommercialNumber ||
+        (dto as any).taxNumber ||
+        (dto as any).commercialRegisterNumber ||
+        (dto as any).taxCardNumber ||
+        null
+      );
+
+      // S3 fileKey validation
+      const rawDoc = dto.fileKey || dto.documentKey || dto.documentUrl;
+      const validatedStorageKey = validateAndExtractS3Key(rawDoc);
+
+      // 3. تحديد الدور ونوع الكيان التجاري
+      const rawType = (
+        dto.businessType ||
+        (dto as any).accountType ||
+        ''
+      )
+        .toString()
+        .toUpperCase();
+
+      const normalizedRole: RolesEnum =
+        role === RolesEnum.COMPANY_ADMIN ||
+        (role as string)?.toLowerCase() === 'company_admin' ||
+        (dto as any).accountType?.toLowerCase() === 'company_admin' ||
+        rawType === 'COMPANY' ||
+        rawType === 'COMPANY_ADMIN'
+          ? RolesEnum.COMPANY_ADMIN
+          : RolesEnum.SELLER;
+
+      const entityType: EntityTypeEnum =
+        normalizedRole === RolesEnum.COMPANY_ADMIN
+          ? EntityTypeEnum.COMPANY
+          : EntityTypeEnum.INDEPENDENT_SELLER;
+
+      this.logger.debug(
+        `[REGISTER_SELLER_SERVICE] Step 2: Normalized role="${normalizedRole}", entityType="${entityType}". Starting database transaction via runSafeTransaction...`,
+      );
+
+      // 4. تشفير كلمة المرور وتوليد OTP
+      const saltRounds = 10;
+      const hashedPassword = await bcrypt.hash(password, saltRounds);
+      const otp = Math.floor(100000 + Math.random() * 900000).toString();
+      const otpHash = await bcrypt.hash(otp, saltRounds);
+      const otpExpiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
+
+      const targetUserId = new Types.ObjectId();
+
+      // Execute all database writes atomically inside runSafeTransaction
+      const hasTopology = this.connection && getTopologyDescription(this.connection);
+      const shouldRunTxn = this.connection && (hasTopology || process.env.NODE_ENV === 'production');
+
+      const executeTxn = async (session?: any) => {
+        const passOptions = session ? [{ session }] : [];
+
+        // 1. فحص عدم تكرار البريد التجاري داخل الجلسة
+        this.logger.debug(`[REGISTER_SELLER_SERVICE] Step 3a: Checking email "${email.toLowerCase()}" in User collection...`);
+        const existingUser = session
+          ? await this.userRepo.getOne(
+              { email: email.toLowerCase() },
+              undefined,
+              { session },
+            )
+          : await this.userRepo.getOne({ email: email.toLowerCase() });
+        if (existingUser) {
+          this.logger.warn(`[REGISTER_SELLER_SERVICE] Conflict: Email "${email.toLowerCase()}" already exists`);
+          throw new ConflictException('البريد الإلكتروني مستخدم بالفعل');
+        }
+
+        // 2. فحص عدم تكرار اسم المتجر بحماية Safe Regex
+        const escapedStoreName = escapeRegExp(trimmedStoreName);
+        this.logger.debug(`[REGISTER_SELLER_SERVICE] Step 3b: Checking storeName "${trimmedStoreName}" (escaped: "${escapedStoreName}")...`);
+        const existingEntity = session
+          ? await this.sellingEntityRepo.getOne(
+              {
+                $or: [
+                  { legalName: { $regex: new RegExp(`^${escapedStoreName}$`, 'i') } },
+                  { tradeName: { $regex: new RegExp(`^${escapedStoreName}$`, 'i') } },
+                ],
+              },
+              undefined,
+              { session },
+            )
+          : await this.sellingEntityRepo.getOne({
+              $or: [
+                { legalName: { $regex: new RegExp(`^${escapedStoreName}$`, 'i') } },
+                { tradeName: { $regex: new RegExp(`^${escapedStoreName}$`, 'i') } },
+              ],
+            });
+        if (existingEntity) {
+          this.logger.warn(`[REGISTER_SELLER_SERVICE] Conflict: Store name "${trimmedStoreName}" already exists`);
+          throw new ConflictException('اسم المتجر مستخدم بالفعل');
+        }
+
+        // 5. إنشاء كائن SellingEntity بحالة PENDING_APPROVAL
+        this.logger.debug(
+          `[REGISTER_SELLER_SERVICE] Step 4: Creating SellingEntity record (type: ${entityType}, status: ${EntityStatusEnum.PENDING_APPROVAL})...`,
+        );
+        const sellingEntity = await this.sellingEntityRepo.create(
+          {
+            legalName: trimmedStoreName,
+            tradeName: trimmedStoreName,
+            type: entityType,
+            status: EntityStatusEnum.PENDING_APPROVAL,
+            primaryOwnerId: targetUserId,
+            description: description || null,
+            documentUrl: validatedStorageKey || null,
+            businessDetails: {
+              taxNumber: effectiveTax || null,
+              commercialRegister: effectiveTax || null,
+              phone: effectivePhone,
+              address: effectiveAddress,
+            },
+            commissionPercentage: 10,
+            commissionFixedFee: 0,
+          },
+          ...passOptions,
+        );
+        this.logger.debug(`[REGISTER_SELLER_SERVICE] Created SellingEntity with ID="${sellingEntity._id}"`);
+
+        // 6. إنشاء المستخدم وربطه بالـ sellingEntityId
+        this.logger.debug(
+          `[REGISTER_SELLER_SERVICE] Step 5: Creating User record (email: ${email.toLowerCase()}, role: ${normalizedRole}, sellingEntityId: ${sellingEntity._id})...`,
+        );
+        const createdUser = await this.userRepo.create(
+          {
+            _id: targetUserId,
+            userName,
+            email: email.toLowerCase(),
+            phoneNumber: effectivePhone,
+            password: hashedPassword,
+            gender: gender || GenderEnum.male,
+            role: normalizedRole,
+            status: AccountStatusEnum.ACTIVE,
+            isEmailVerified: false,
+            emailVerificationOtpHash: otpHash,
+            emailVerificationOtpExpiresAt: otpExpiresAt,
+            sellingEntityId: sellingEntity._id,
+          },
+          ...passOptions,
+        );
+        this.logger.debug(`[REGISTER_SELLER_SERVICE] Created User with ID="${createdUser._id || targetUserId}"`);
+
+        const actualUserId = createdUser._id || targetUserId;
+
+        // 7. ربط الكيان التجاري بالمستخدم الفعلي كـ primaryOwnerId
+        await this.sellingEntityRepo.updateOne(
+          { _id: sellingEntity._id },
+          { primaryOwnerId: actualUserId },
+          ...passOptions,
+        );
+
+        // 8. حقن الصلاحيات الافتراضية للدور
+        const defaultPerms = normalizePermissions(
+          getDefaultPermissionsForRole(normalizedRole),
+          normalizedRole,
+        );
+        await this.permissionRepo.upsertUserPermissions(
+          actualUserId.toString(),
+          [...defaultPerms],
+          ...passOptions,
+        );
+
+        return {
+          createdUser,
+          sellingEntity,
+          actualUserId,
+        };
+      };
+
+      const txnResult = shouldRunTxn
+        ? await runSafeTransaction(this.connection, executeTxn, this.logger)
+        : await executeTxn(undefined);
+
+      // 10. إرسال بريد الـ OTP للتحقق STRICTLY بعد اكتمال وحفظ المعاملة
+      this.logger.debug(`[REGISTER_SELLER_SERVICE] Step 7: Transaction committed. Dispatching OTP email to "${email}"...`);
+      try {
+        await this.mailerService.send({
+          to: email,
+          subject: 'تأكيد التسجيل كبائع / شركة - رمز التحقق',
+          html: `<p>مرحباً <strong>${userName}</strong>،</p><p>رمز التحقق الخاص بك لتفعيل متجر <strong>${trimmedStoreName}</strong> هو: <strong>${otp}</strong></p><p>ينتهي هذا الرمز خلال 10 دقائق.</p>`,
+        });
+        this.logger.debug(`[REGISTER_SELLER_SERVICE] Step 7 complete: OTP email sent successfully to "${email}"`);
+      } catch (mailErr: any) {
+        this.logger.warn(
+          `[REGISTER_SELLER_SERVICE] Non-blocking mailer warning for "${email}": ${mailErr.message}`,
+        );
+      }
+
+      const rawUser = (txnResult.createdUser as any).toObject
+        ? (txnResult.createdUser as any).toObject()
+        : txnResult.createdUser;
+
+      const {
+        password: _,
+        emailVerificationOtpHash: __,
+        emailVerificationOtpExpiresAt: ___,
+        ...userResponse
+      } = rawUser;
+
+      this.logger.debug(
+        `[REGISTER_SELLER_SERVICE] Registration fully completed for user="${txnResult.actualUserId}", entity="${txnResult.sellingEntity._id}"`,
+      );
+
+      return {
+        message:
+          'تم تسجيل المتجر بنجاح. يرجى تأكيد البريد الإلكتروني باستخدام رمز التحقق المرسل.',
+        user: userResponse,
+        sellingEntity: {
+          id: txnResult.sellingEntity._id,
+          storeName: trimmedStoreName,
+          status: EntityStatusEnum.PENDING_APPROVAL,
+        },
+      };
+    } catch (err: any) {
+      this.logger.error(
+        `[REGISTER_SELLER_SERVICE] FATAL ERROR during registerSeller for email="${dto.email}": ${err.name} - ${err.message} (Mongo Code: ${err.code || 'N/A'})`,
+        err.stack,
+      );
+      throw err;
     }
-
-    // 2. فحص عدم تكرار اسم المتجر
-    const trimmedStoreName = storeName.trim();
-    const existingEntity = await this.sellingEntityRepo.getOne({
-      $or: [
-        { legalName: { $regex: new RegExp(`^${trimmedStoreName}$`, 'i') } },
-        { tradeName: { $regex: new RegExp(`^${trimmedStoreName}$`, 'i') } },
-      ],
-    });
-    if (existingEntity) {
-      throw new ConflictException('اسم المتجر مستخدم بالفعل');
-    }
-
-    // 3. تحديد الدور ونوع الكيان التجاري
-    const normalizedRole: RolesEnum =
-      role === RolesEnum.COMPANY_ADMIN ||
-      (role as string)?.toLowerCase() === 'company_admin'
-        ? RolesEnum.COMPANY_ADMIN
-        : RolesEnum.SELLER;
-
-    const entityType: EntityTypeEnum =
-      normalizedRole === RolesEnum.COMPANY_ADMIN
-        ? EntityTypeEnum.COMPANY
-        : EntityTypeEnum.INDEPENDENT_SELLER;
-
-    // 4. تشفير كلمة المرور وتوليد OTP
-    const saltRounds = 10;
-    const hashedPassword = await bcrypt.hash(password, saltRounds);
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    const otpHash = await bcrypt.hash(otp, saltRounds);
-    const otpExpiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
-
-    const targetUserId = new Types.ObjectId();
-
-    // 5. إنشاء كائن SellingEntity بحالة PENDING_APPROVAL
-    const sellingEntity = await this.sellingEntityRepo.create({
-      legalName: trimmedStoreName,
-      tradeName: trimmedStoreName,
-      type: entityType,
-      status: EntityStatusEnum.PENDING_APPROVAL,
-      primaryOwnerId: targetUserId,
-      description: description || null,
-      documentUrl: documentUrl || null,
-      businessDetails: {
-        taxNumber: taxOrCommercialNumber || null,
-        commercialRegister: taxOrCommercialNumber || null,
-        phone: phoneNumber,
-        address: description || null,
-      },
-      commissionPercentage: 10,
-      commissionFixedFee: 0,
-    });
-
-    // 6. إنشاء المستخدم وربطه بالـ sellingEntityId
-    const createdUser = await this.userRepo.create({
-      _id: targetUserId,
-      userName,
-      email: email.toLowerCase(),
-      phoneNumber,
-      password: hashedPassword,
-      gender: gender || GenderEnum.male,
-      role: normalizedRole,
-      status: AccountStatusEnum.ACTIVE,
-      isEmailVerified: false,
-      emailVerificationOtpHash: otpHash,
-      emailVerificationOtpExpiresAt: otpExpiresAt,
-      sellingEntityId: sellingEntity._id,
-    });
-
-    const actualUserId = createdUser._id || targetUserId;
-
-    // 7. ربط الكيان التجاري بالمستخدم الفعلي كـ primaryOwnerId
-    await this.sellingEntityRepo.updateOne(
-      { _id: sellingEntity._id },
-      { primaryOwnerId: actualUserId },
-    );
-
-    // 8. حقن الصلاحيات الافتراضية للدور
-    const defaultPerms = normalizePermissions(
-      getDefaultPermissionsForRole(normalizedRole),
-      normalizedRole,
-    );
-    await this.permissionRepo.upsertUserPermissions(
-      actualUserId.toString(),
-      [...defaultPerms],
-    );
-
-    // 9. إرسال بريد الـ OTP للتحقق
-    await this.mailerService.send({
-      to: email,
-      subject: 'تأكيد التسجيل كبائع / شركة - رمز التحقق',
-      html: `<p>مرحباً <strong>${userName}</strong>،</p><p>رمز التحقق الخاص بك لتفعيل متجر <strong>${trimmedStoreName}</strong> هو: <strong>${otp}</strong></p><p>ينتهي هذا الرمز خلال 10 دقائق.</p>`,
-    });
-
-    const rawUser = (createdUser as any).toObject
-      ? (createdUser as any).toObject()
-      : createdUser;
-
-    const {
-      password: _,
-      emailVerificationOtpHash: __,
-      emailVerificationOtpExpiresAt: ___,
-      ...userResponse
-    } = rawUser;
-
-    return {
-      message:
-        'تم تسجيل المتجر بنجاح. يرجى تأكيد البريد الإلكتروني باستخدام رمز التحقق المرسل.',
-      user: userResponse,
-      sellingEntity: {
-        id: sellingEntity._id,
-        storeName: trimmedStoreName,
-        status: EntityStatusEnum.PENDING_APPROVAL,
-      },
-    };
   }
 
   async verifyOtp(verifyOtpDto: VerifyOtpDto) {
@@ -617,6 +783,17 @@ export class AuthService {
 
   async login(loginDto: LoginAuthDto, req?: any) {
     const { email, password, deviceInfo, ipAddress } = loginDto;
+    const clientIp =
+      req?.headers?.['x-forwarded-for']?.toString().split(',')[0].trim() ||
+      req?.ip ||
+      req?.socket?.remoteAddress ||
+      ipAddress ||
+      '127.0.0.1';
+    const clientDevice =
+      req?.headers?.['user-agent'] ||
+      deviceInfo ||
+      'Web Browser';
+
     console.log('[AUTH LOGIN] 1. Login started for email:', email);
 
     console.log('[AUTH LOGIN] 2. Querying user from DB...');
@@ -624,6 +801,20 @@ export class AuthService {
     console.log('[AUTH LOGIN] 2. User found in DB:', !!user, user?._id ? `(ID: ${user._id})` : '');
     if (!user || !user._id) {
       console.log('[AUTH LOGIN] Error: Invalid email or password (user not found)');
+      await this.recordSecurityAudit({
+        actorId: null,
+        actorType: 'ANONYMOUS',
+        action: AuditActionEnum.LOGIN_FAILED,
+        targetEntity: 'User',
+        targetId: email.toLowerCase(),
+        newState: {
+          reason: 'USER_NOT_FOUND',
+          attemptedEmail: email.toLowerCase(),
+          deviceInfo: clientDevice,
+        },
+        ipAddress: clientIp,
+        tenantScope: 'GLOBAL',
+      });
       throw new UnauthorizedException('Invalid email or password');
     }
 
@@ -632,12 +823,41 @@ export class AuthService {
     console.log('[AUTH LOGIN] 3. Password match result:', isPasswordValid);
     if (!isPasswordValid) {
       console.log('[AUTH LOGIN] Error: Invalid email or password (password mismatch)');
+      await this.recordSecurityAudit({
+        actorId: user._id.toString(),
+        actorType: 'USER',
+        action: AuditActionEnum.LOGIN_FAILED,
+        targetEntity: 'User',
+        targetId: user._id.toString(),
+        newState: {
+          reason: 'INVALID_CREDENTIALS',
+          attemptedEmail: email.toLowerCase(),
+          deviceInfo: clientDevice,
+        },
+        ipAddress: clientIp,
+        sellingEntityId: user.sellingEntityId ? user.sellingEntityId.toString() : null,
+        tenantScope: user.sellingEntityId ? 'SELLING_ENTITY' : 'GLOBAL',
+      });
       throw new UnauthorizedException('Invalid email or password');
     }
 
     const status = user.status ?? AccountStatusEnum.ACTIVE;
     if (status !== AccountStatusEnum.ACTIVE) {
       console.log('[AUTH LOGIN] Error: Account status is', status);
+      await this.recordSecurityAudit({
+        actorId: user._id.toString(),
+        actorType: 'USER',
+        action: AuditActionEnum.LOGIN_FAILED,
+        targetEntity: 'User',
+        targetId: user._id.toString(),
+        newState: {
+          reason: `ACCOUNT_${status}`,
+          attemptedEmail: email.toLowerCase(),
+          deviceInfo: clientDevice,
+        },
+        ipAddress: clientIp,
+        tenantScope: 'GLOBAL',
+      });
       throw new ForbiddenException(
         `Account is ${status.toLowerCase()}. Access denied.`,
       );
@@ -647,6 +867,20 @@ export class AuthService {
 
     if (userRole === RolesEnum.CUSTOMER && !user.isEmailVerified) {
       console.log('[AUTH LOGIN] Error: Customer email is not verified');
+      await this.recordSecurityAudit({
+        actorId: user._id.toString(),
+        actorType: 'USER',
+        action: AuditActionEnum.LOGIN_FAILED,
+        targetEntity: 'User',
+        targetId: user._id.toString(),
+        newState: {
+          reason: 'EMAIL_NOT_VERIFIED',
+          attemptedEmail: email.toLowerCase(),
+          deviceInfo: clientDevice,
+        },
+        ipAddress: clientIp,
+        tenantScope: 'GLOBAL',
+      });
       throw new UnauthorizedException(
         'Email not verified. Please verify your email first.',
       );
@@ -752,17 +986,6 @@ export class AuthService {
     const refreshTokenHash = await bcrypt.hash(refreshToken, 10);
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
 
-    const clientIp =
-      req?.headers?.['x-forwarded-for']?.toString().split(',')[0].trim() ||
-      req?.ip ||
-      req?.socket?.remoteAddress ||
-      ipAddress ||
-      '127.0.0.1';
-    const clientDevice =
-      req?.headers?.['user-agent'] ||
-      deviceInfo ||
-      'Web Browser';
-
     console.log('[AUTH LOGIN] 8. Creating session in database...');
     const session = await this.sessionRepo.create({
       userId: user._id,
@@ -777,6 +1000,23 @@ export class AuthService {
       expiresAt,
     });
     console.log('[AUTH LOGIN] 8. Session created successfully. Session ID:', session?._id);
+
+    await this.recordSecurityAudit({
+      actorId: userIdStr,
+      actorType: 'USER',
+      action: AuditActionEnum.LOGIN_SUCCESS,
+      targetEntity: 'User',
+      targetId: userIdStr,
+      newState: {
+        email: user.email,
+        role: userRole,
+        sessionId: session._id ? session._id.toString() : undefined,
+        deviceInfo: clientDevice,
+      },
+      ipAddress: clientIp,
+      sellingEntityId: sellingEntityId || (user.sellingEntityId ? user.sellingEntityId.toString() : null),
+      tenantScope: (sellingEntityId || user.sellingEntityId) ? 'SELLING_ENTITY' : 'GLOBAL',
+    });
 
     console.log('[AUTH LOGIN] 9. Login finished successfully. Returning response.');
     return {
@@ -1121,6 +1361,20 @@ export class AuthService {
       },
     );
 
+    await this.recordSecurityAudit({
+      actorId: userId || (session.userId ? session.userId.toString() : null),
+      actorType: 'USER',
+      action: AuditActionEnum.LOGOUT,
+      targetEntity: 'Session',
+      targetId: sessionId,
+      newState: {
+        revocationReason: 'USER_LOGOUT',
+        isRevoked: true,
+      },
+      ipAddress: session.ipAddress,
+      tenantScope: 'GLOBAL',
+    });
+
     return {
       success: true,
       message: 'Logged out successfully from session',
@@ -1140,6 +1394,19 @@ export class AuthService {
     );
 
     await this.invalidateUserToken(userId);
+
+    await this.recordSecurityAudit({
+      actorId: userId,
+      actorType: 'USER',
+      action: AuditActionEnum.TOKENS_REVOKED,
+      targetEntity: 'User',
+      targetId: userId,
+      newState: {
+        revocationReason: 'USER_LOGOUT_ALL',
+        scope: 'ALL_SESSIONS',
+      },
+      tenantScope: 'GLOBAL',
+    });
 
     return {
       success: true,
@@ -1202,6 +1469,19 @@ export class AuthService {
     this.logger.log(
       `[PASSWORD RESET] Verification OTP requested for email: ${email}`,
     );
+
+    await this.recordSecurityAudit({
+      actorId: user?._id ? user._id.toString() : null,
+      actorType: user?._id ? 'USER' : 'ANONYMOUS',
+      action: AuditActionEnum.PASSWORD_RESET_REQUEST,
+      targetEntity: 'User',
+      targetId: email,
+      newState: {
+        email,
+        requestedAt: new Date().toISOString(),
+      },
+      tenantScope: 'GLOBAL',
+    });
 
     const htmlContent = `
       <div dir="rtl" style="font-family: Arial, sans-serif; padding: 20px; line-height: 1.6;">
@@ -1477,6 +1757,19 @@ export class AuthService {
     this.logger.log(
       `Password reset successfully for ${email}. All previous sessions and tokens globally invalidated.`,
     );
+
+    await this.recordSecurityAudit({
+      actorId: user._id.toString(),
+      actorType: 'USER',
+      action: AuditActionEnum.PASSWORD_RESET_CONFIRM,
+      targetEntity: 'User',
+      targetId: user._id.toString(),
+      newState: {
+        email,
+        sessionsRevoked: true,
+      },
+      tenantScope: 'GLOBAL',
+    });
 
     return {
       success: true,

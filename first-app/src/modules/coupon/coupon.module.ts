@@ -17,6 +17,7 @@ import {
   InventorySchema,
 } from '../../models/inventory/inventory.schema';
 import { Product, ProductSchema } from '../../models/product/product.schema';
+import { SellingEntityMongoModule } from '../../shared/modules/selling-entity.mongo.module';
 
 @Module({
   imports: [
@@ -26,6 +27,7 @@ import { Product, ProductSchema } from '../../models/product/product.schema';
       { name: Inventory.name, schema: InventorySchema },
       { name: Product.name, schema: ProductSchema },
     ]),
+    SellingEntityMongoModule,
   ],
   controllers: [CouponController],
   providers: [

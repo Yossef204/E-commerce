@@ -4,12 +4,14 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { Types } from 'mongoose';
 import { CouponRepo } from '../../models/coupon/coupon.repository';
 import { CouponUsageRepo } from '../../models/coupon/coupon-usage.repository';
 import { InventoryRepo } from '../../models/inventory/inventory.repository';
 import { ProductRepo } from '../../models/product/product.repository';
+import { MerchantEligibilityService } from '../selling-entity/merchant-eligibility.service';
 import { CreateVendorCouponDto } from './dto/create-vendor-coupon.dto';
 import { CreatePlatformCouponDto } from './dto/create-platform-coupon.dto';
 import { CartItemDto } from './dto/apply-coupon.dto';
@@ -38,6 +40,7 @@ export class CouponService {
     private readonly couponUsageRepo: CouponUsageRepo,
     private readonly inventoryRepo: InventoryRepo,
     private readonly productRepo: ProductRepo,
+    @Optional() private readonly merchantEligibilityService?: MerchantEligibilityService,
   ) {}
 
   async createVendorCoupon(
@@ -48,6 +51,10 @@ export class CouponService {
       throw new ForbiddenException(
         'User does not belong to a valid selling entity',
       );
+    }
+
+    if (this.merchantEligibilityService) {
+      await this.merchantEligibilityService.assertEntityEligible(sellingEntityIdStr);
     }
 
     const code = dto.code.trim().toUpperCase();
@@ -273,8 +280,14 @@ export class CouponService {
     let applicableSubtotal = 0;
 
     if (coupon.scope === CouponScopeEnum.VENDOR) {
-      if (!coupon.sellingEntityId) {
+      if (!coupon.sellingEntityId || !Types.ObjectId.isValid(coupon.sellingEntityId.toString())) {
         throw new BadRequestException('Vendor coupon lacks sellingEntityId');
+      }
+
+      if (this.merchantEligibilityService) {
+        await this.merchantEligibilityService.assertEntityEligible(
+          coupon.sellingEntityId,
+        );
       }
 
       const matchingItems = resolvedItems.filter(
@@ -352,7 +365,17 @@ export class CouponService {
     discountAmount: number,
     options?: any,
   ) {
-    await this.couponRepo.incrementUsedCount(couponId, options);
+    const updatedCoupon = await this.couponRepo.incrementUsedCount(couponId, options);
+    if (!updatedCoupon) {
+      throw new BadRequestException('عذراً، تم الوصول إلى الحد الأقصى لاستخدام هذا الكوبون');
+    }
+
+    const maxUsagePerUser = updatedCoupon.usagePerUser || 1;
+    const userCount = await this.couponUsageRepo.countUserUsages(couponId, userId, options);
+    if (userCount >= maxUsagePerUser) {
+      throw new BadRequestException('لقد استنفدت الحد المسموح لك لاستخدام هذا الكوبون');
+    }
+
     return this.couponUsageRepo.create(
       {
         couponId,

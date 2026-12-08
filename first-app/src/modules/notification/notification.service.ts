@@ -20,6 +20,7 @@ export class NotificationService {
     type: NotificationTypeEnum,
     channel: NotificationChannelEnum = NotificationChannelEnum.IN_APP,
     metadata?: Record<string, any>,
+    eventId?: string,
   ) {
     this.logger.log(
       `[${channel}] Sending notification '${title}' to user ${userId}`,
@@ -43,7 +44,8 @@ export class NotificationService {
       type,
       isRead: false,
       metadata,
-    });
+      ...(eventId ? { eventId } : {}),
+    } as any);
   }
 
   @OnEvent('order.placed', { async: true })

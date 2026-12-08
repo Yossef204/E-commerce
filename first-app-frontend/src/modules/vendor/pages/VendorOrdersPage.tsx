@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useOutletContext } from 'react-router-dom';
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   ShoppingBag,
   Truck,
@@ -17,52 +18,72 @@ import type { SellingEntity, VendorOrder, EntityOrderStatus } from '../../../typ
 
 export const VendorOrdersPage: React.FC = () => {
   const { entity } = useOutletContext<{ entity: SellingEntity | null }>();
-  const [orders, setOrders] = useState<VendorOrder[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const queryClient = useQueryClient();
 
   // Status update state
   const [updatingOrderId, setUpdatingOrderId] = useState<string | null>(null);
   const [selectedStatus, setSelectedStatus] = useState<Record<string, EntityOrderStatus>>({});
   const [statusNote, setStatusNote] = useState<Record<string, string>>({});
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
-
-  const fetchOrders = async () => {
-    if (!entity?._id) return;
-    try {
-      setLoading(true);
-      const data = await vendorApi.getEntityOrders(entity._id);
-      setOrders(data);
-    } catch (err: any) {
-      setError(err.response?.data?.message || 'فشل في تحميل الطلبات الواردة لمتجرك');
-    } finally {
-      setLoading(false);
-    }
-  };
+  const [mutationError, setMutationError] = useState<string | null>(null);
+  const successTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    fetchOrders();
-  }, [entity]);
+    return () => {
+      if (successTimerRef.current) clearTimeout(successTimerRef.current);
+    };
+  }, []);
 
-  const handleUpdateStatus = async (orderId: string) => {
-    const status = selectedStatus[orderId];
-    if (!status) return;
-    const note = statusNote[orderId] || '';
+  const {
+    data: orders = [],
+    isLoading: loading,
+    isError: isOrdersError,
+    error: ordersError,
+    refetch: fetchOrders,
+  } = useQuery<VendorOrder[]>({
+    queryKey: ['vendor-orders', entity?._id],
+    enabled: Boolean(entity?._id),
+    queryFn: async () => {
+      setMutationError(null);
+      return await vendorApi.getEntityOrders(entity!._id);
+    },
+  });
 
-    try {
-      setUpdatingOrderId(orderId);
-      setError(null);
-      await vendorApi.updateOrderStatus(orderId, status, note);
-
-      setSuccessMsg(`تم تحديث حالة الطلب إلى (${status}) بنجاح!`);
-      await fetchOrders();
-    } catch (err: any) {
-      setError(err.response?.data?.message || 'فشل تحديث حالة الطلب');
-    } finally {
+  const updateStatusMutation = useMutation({
+    mutationFn: ({ orderId, status, note }: { orderId: string; status: EntityOrderStatus; note: string }) =>
+      vendorApi.updateOrderStatus(orderId, status, note),
+    onSuccess: (_data, variables) => {
+      setMutationError(null);
+      setStatusNote((prev) => ({ ...prev, [variables.orderId]: '' }));
+      setSuccessMsg(`تم تحديث حالة الطلب إلى (${variables.status}) بنجاح!`);
+      if (successTimerRef.current) clearTimeout(successTimerRef.current);
+      successTimerRef.current = setTimeout(() => setSuccessMsg(null), 3000);
+      queryClient.invalidateQueries({ queryKey: ['vendor-orders', entity?._id] });
+      queryClient.invalidateQueries({ queryKey: ['vendor-dashboard'] });
+      queryClient.invalidateQueries({ queryKey: ['vendor-financial-summary'] });
+    },
+    onError: (err: any) => {
+      setMutationError(err?.response?.data?.message || 'فشل تحديث حالة الطلب');
+    },
+    onSettled: () => {
       setUpdatingOrderId(null);
-      setTimeout(() => setSuccessMsg(null), 3000);
-    }
+    },
+  });
+
+  const handleUpdateStatus = (orderId: string) => {
+    const status = selectedStatus[orderId];
+    if (!status || updatingOrderId) return;
+    const note = statusNote[orderId] || '';
+    setMutationError(null);
+    setUpdatingOrderId(orderId);
+    updateStatusMutation.mutate({ orderId, status, note });
   };
+
+  const error =
+    mutationError ||
+    (isOrdersError
+      ? (ordersError as any)?.response?.data?.message || 'فشل في تحميل الطلبات الواردة لمتجرك'
+      : null);
 
   const getOrderStatusBadge = (status: EntityOrderStatus) => {
     switch (status) {
@@ -129,9 +150,19 @@ export const VendorOrdersPage: React.FC = () => {
 
       {/* Notifications */}
       {error && (
-        <div className="bg-rose-50 border border-rose-200 text-rose-700 p-4 rounded-2xl flex items-center gap-3 text-xs font-bold shadow-sm">
-          <AlertCircle className="w-5 h-5 shrink-0" />
-          <span>{error}</span>
+        <div className="bg-rose-50 border border-rose-200 text-rose-700 p-4 rounded-2xl flex items-center justify-between gap-3 text-xs font-bold shadow-sm">
+          <div className="flex items-center gap-3">
+            <AlertCircle className="w-5 h-5 shrink-0" />
+            <span>{error}</span>
+          </div>
+          {isOrdersError && (
+            <button
+              onClick={() => fetchOrders()}
+              className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold transition cursor-pointer"
+            >
+              إعادة المحاولة
+            </button>
+          )}
         </div>
       )}
 
@@ -143,12 +174,18 @@ export const VendorOrdersPage: React.FC = () => {
       )}
 
       {/* Content */}
-      {loading ? (
+      {!entity?._id ? (
+        <div className="bg-white rounded-2xl border border-dashed border-slate-200 p-12 text-center shadow-sm">
+          <ShoppingBag className="w-12 h-12 text-slate-300 mx-auto mb-3" />
+          <h3 className="text-sm font-bold text-slate-800">لا يوجد متجر محدد حالياً</h3>
+          <p className="text-xs text-slate-400 mt-1">يرجى التأكد من تفعيل المتجر لعرض الطلبات الواردة.</p>
+        </div>
+      ) : loading ? (
         <div className="flex flex-col items-center justify-center p-12 bg-white rounded-2xl border border-slate-200 shadow-sm">
           <Loader2 className="w-8 h-8 animate-spin text-blue-600 mb-3" />
           <p className="text-xs text-slate-500 font-semibold">جاري جلب الطلبات الواردة...</p>
         </div>
-      ) : orders.length === 0 ? (
+      ) : isOrdersError ? null : orders.length === 0 ? (
         <div className="bg-white rounded-2xl border border-dashed border-slate-200 p-12 text-center shadow-sm">
           <ShoppingBag className="w-12 h-12 text-slate-300 mx-auto mb-3" />
           <h3 className="text-sm font-bold text-slate-800">لا توجد طلبات حية لمتجرك حتى الآن</h3>
@@ -224,6 +261,10 @@ export const VendorOrdersPage: React.FC = () => {
                         <DollarSign className="w-4 h-4 text-emerald-600" />
                         تم إطلاق المبلغ (RELEASED) لحساب المحفظة
                       </span>
+                    ) : order.status === 'CANCELLED' ? (
+                      <span className="text-slate-600">
+                        تم إلغاء الطلب — الضمان غير نشط
+                      </span>
                     ) : (
                       <span className="text-amber-700">
                         محتجز في الضمان (HELD) لحين تأكيد التسليم
@@ -239,6 +280,7 @@ export const VendorOrdersPage: React.FC = () => {
                       تحديث حالة الشحن:
                     </label>
                     <select
+                      disabled={isUpdating || order.status === 'DELIVERED' || order.status === 'CANCELLED'}
                       value={currentSelectedStatus}
                       onChange={(e) =>
                         setSelectedStatus({
@@ -271,7 +313,12 @@ export const VendorOrdersPage: React.FC = () => {
                   </div>
 
                   <button
-                    disabled={isUpdating || currentSelectedStatus === order.status}
+                    disabled={
+                      isUpdating ||
+                      order.status === 'DELIVERED' ||
+                      order.status === 'CANCELLED' ||
+                      currentSelectedStatus === order.status
+                    }
                     onClick={() => handleUpdateStatus(order._id)}
                     className="px-5 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-lg shadow-sm disabled:opacity-40 transition-all w-full md:w-auto flex items-center justify-center gap-1.5"
                   >
@@ -289,7 +336,7 @@ export const VendorOrdersPage: React.FC = () => {
                     <details className="group">
                       <summary className="text-[11px] font-bold text-slate-500 cursor-pointer hover:text-slate-800 flex items-center gap-1">
                         <History className="w-3.5 h-3.5 text-slate-400" />
-                        سجل التغييرات والسجل الشمني ({order.statusHistory.length})
+                        سجل التغييرات والسجل الزمني ({order.statusHistory.length})
                       </summary>
                       <div className="mt-2 space-y-1 pl-4 border-r-2 border-slate-200 pr-2">
                         {order.statusHistory.map((h, i) => (

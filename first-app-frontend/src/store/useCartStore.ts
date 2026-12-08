@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type { CartItem, CartStore } from '../types/cart';
+import { customerApi } from '../api/customer';
 
 /**
  * استخراج معرف المستخدم الحالي من التخزين المحلي لجلسة المصادقة
@@ -35,10 +36,15 @@ const loadCartFromStorage = (key: string): CartItem[] => {
     const stored = localStorage.getItem(key);
     if (!stored) return [];
     const parsed = JSON.parse(stored);
-    if (Array.isArray(parsed)) return parsed;
-    if (Array.isArray(parsed?.items)) return parsed.items;
-    if (Array.isArray(parsed?.state?.items)) return parsed.state.items;
-    return [];
+    let rawItems: CartItem[] = [];
+    if (Array.isArray(parsed)) rawItems = parsed;
+    else if (Array.isArray(parsed?.items)) rawItems = parsed.items;
+    else if (Array.isArray(parsed?.state?.items)) rawItems = parsed.state.items;
+    // Initial local items must always start unverified until backend confirmation
+    return rawItems.map((item) => ({
+      ...item,
+      isVerified: false,
+    }));
   } catch {
     return [];
   }
@@ -58,6 +64,8 @@ const initialItems = loadCartFromStorage(initialKey);
 
 export const useCartStore = create<CartStore>()((set, get) => ({
   items: initialItems,
+  isSyncing: false,
+  syncError: null,
 
   addToCart: (newItem: CartItem) => {
     set((state) => {
@@ -74,11 +82,20 @@ export const useCartStore = create<CartStore>()((set, get) => ({
           ...updatedItems[existingIndex],
           quantity:
             updatedItems[existingIndex].quantity + (newItem.quantity || 1),
+          isAvailable: newItem.isAvailable !== false,
+          unavailableReason: newItem.unavailableReason || null,
+          isVerified: false,
         };
       } else {
         updatedItems = [
           ...state.items,
-          { ...newItem, quantity: newItem.quantity || 1 },
+          {
+            ...newItem,
+            quantity: newItem.quantity || 1,
+            isAvailable: newItem.isAvailable !== false,
+            unavailableReason: newItem.unavailableReason || null,
+            isVerified: false,
+          },
         ];
       }
 
@@ -104,6 +121,14 @@ export const useCartStore = create<CartStore>()((set, get) => ({
     variantSku: string,
     quantity: number,
   ) => {
+    const item = get().items.find(
+      (i) => i.productId === productId && i.variantSku === variantSku,
+    );
+    // منع تعديل كمية المنتجات غير المتوفرة أو غير المؤكدة
+    if (item && (item.isAvailable === false || !item.isVerified)) {
+      return;
+    }
+
     if (quantity <= 0) {
       get().removeFromCart(productId, variantSku);
       return;
@@ -121,6 +146,62 @@ export const useCartStore = create<CartStore>()((set, get) => ({
     });
   },
 
+  setCartItems: (items: CartItem[]) => {
+    const key = getCartStorageKey(activeUserId);
+    saveCartToStorage(key, items);
+    set({ items });
+  },
+
+  syncWithBackend: async () => {
+    if (get().isSyncing) return;
+    set({ isSyncing: true, syncError: null });
+
+    try {
+      const res = await customerApi.getCart();
+      const backendItems = res?.data?.data?.items;
+      if (Array.isArray(backendItems)) {
+        const currentItems = get().items;
+        const updated = currentItems.map((localItem) => {
+          const match = backendItems.find(
+            (bi: any) =>
+              (bi.productId?._id || bi.productId)?.toString() ===
+                localItem.productId && bi.variantSku === localItem.variantSku,
+          );
+          if (match) {
+            return {
+              ...localItem,
+              isAvailable: match.isAvailable !== false,
+              unavailableReason: match.unavailableReason || null,
+              isVerified: true,
+              price:
+                match.price !== undefined ? match.price : localItem.price,
+            };
+          }
+          // Item exists locally but is omitted from backend response:
+          // Do not delete, do not assume available, mark as unverified.
+          return {
+            ...localItem,
+            isAvailable: false,
+            isVerified: false,
+            unavailableReason:
+              'المنتج غير موجود في سلة حسابك أو بانتظار التحقق',
+          };
+        });
+
+        get().setCartItems(updated);
+      }
+      set({ syncError: null });
+    } catch (err) {
+      console.error('فشل مزامنة السلة مع الخادم:', err);
+      // Preserve cart items, do not clear or trust stale availability
+      set({
+        syncError: 'تعذر التحقق من توفر المنتجات مع الخادم',
+      });
+    } finally {
+      set({ isSyncing: false });
+    }
+  },
+
   /**
    * تفريغ السلة ومسح مفتاحها من التخزين المحلي
    */
@@ -128,7 +209,7 @@ export const useCartStore = create<CartStore>()((set, get) => ({
     const key = getCartStorageKey(activeUserId);
     localStorage.removeItem(key);
     localStorage.removeItem('cart-storage');
-    set({ items: [] });
+    set({ items: [], syncError: null });
   },
 
   /**
@@ -141,7 +222,7 @@ export const useCartStore = create<CartStore>()((set, get) => ({
     localStorage.removeItem('cart-storage');
     localStorage.removeItem('cart_storage_guest');
     activeUserId = null;
-    set({ items: [] });
+    set({ items: [], isSyncing: false, syncError: null });
   },
 
   /**
@@ -152,18 +233,41 @@ export const useCartStore = create<CartStore>()((set, get) => ({
     activeUserId = uid;
     const key = getCartStorageKey(uid);
     const loadedItems = loadCartFromStorage(key);
-    set({ items: loadedItems });
+    set({ items: loadedItems, isSyncing: false, syncError: null });
   },
 
   getTotalPrice: () => {
-    return get().items.reduce(
-      (acc, item) => acc + (Number(item.price) || 0) * item.quantity,
-      0,
-    );
+    return get().items.reduce((acc, item) => {
+      if (item.isAvailable === false || !item.isVerified) return acc;
+      return acc + (Number(item.price) || 0) * item.quantity;
+    }, 0);
   },
 
   getTotalItems: () => {
-    return get().items.reduce((acc, item) => acc + item.quantity, 0);
+    return get().items.reduce((acc, item) => {
+      if (item.isAvailable === false || !item.isVerified) return acc;
+      return acc + item.quantity;
+    }, 0);
+  },
+
+  hasUnavailableItems: () => {
+    return get().items.some(
+      (i) => i.isVerified === true && i.isAvailable === false,
+    );
+  },
+
+  hasUnverifiedItems: () => {
+    return get().items.some((i) => !i.isVerified);
+  },
+
+  isCheckoutAllowed: () => {
+    const { isSyncing, syncError, items } = get();
+    return (
+      !isSyncing &&
+      !syncError &&
+      items.length > 0 &&
+      items.every((i) => i.isVerified === true && i.isAvailable === true)
+    );
   },
 
   getItemsByVendor: () => {

@@ -7,7 +7,9 @@ import { MongooseExceptionFilter } from './common/filters/mongoose-exception.fil
 async function bootstrap() {
   const logger = new Logger('Bootstrap');
   logger.log('Starting NestJS application...');
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create(AppModule, {
+    logger: ['log', 'error', 'warn', 'debug', 'verbose'],
+  });
 
   // Apollo Server 4 Express integration requires req.body to be defined.
   // Express body-parser skips GET requests leaving req.body undefined, causing Apollo to abort with HTTP 500.
@@ -30,20 +32,49 @@ async function bootstrap() {
   );
 
   app.enableCors({
-    origin: true,
+    origin: (origin, callback) => {
+      // Allow requests with no origin (e.g. mobile apps, curl, server-to-server)
+      if (!origin) {
+        return callback(null, true);
+      }
+
+      const isLocal =
+        origin === 'http://localhost:5173' ||
+        origin === 'http://localhost:3000' ||
+        origin.startsWith('http://localhost:') ||
+        origin.startsWith('http://127.0.0.1:');
+
+      const isNgrok =
+        origin.endsWith('.ngrok-free.app') ||
+        origin.endsWith('.ngrok-free.dev') ||
+        origin.endsWith('.ngrok.io') ||
+        /https:\/\/[a-zA-Z0-9-]+\.(ngrok-free\.(app|dev)|ngrok\.io)$/i.test(origin);
+
+      if (isLocal || isNgrok) {
+        return callback(null, true);
+      }
+
+      if (process.env.NODE_ENV !== 'production') {
+        return callback(null, true);
+      }
+
+      return callback(new Error(`Origin ${origin} not allowed by CORS`));
+    },
     credentials: true,
-    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    methods: ['OPTIONS', 'GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
     allowedHeaders: [
       'Content-Type',
       'Authorization',
       'Accept',
-      'Idempotency-Key',
-      'idempotency-key',
+      'X-Requested-With',
       'x-requested-with',
       'ngrok-skip-browser-warning',
+      'Idempotency-Key',
+      'idempotency-key',
     ],
     exposedHeaders: ['Idempotency-Key', 'idempotency-key'],
-    optionsSuccessStatus: 200,
+    preflightContinue: false,
+    optionsSuccessStatus: 204,
   });
 
   // Swagger (OpenAPI) Documentation Setup

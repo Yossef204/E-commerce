@@ -137,8 +137,7 @@ export const App: React.FC = () => {
               path="kyc-review"
               element={
                 <ProtectedRoute
-                  allowedRoles={['super_admin', 'SUPER_ADMIN', 'superadmin']}
-                  requiredPermissions={['verification_document.review']}
+                  allowedRoles={['super_admin', 'SUPER_ADMIN', 'admin', 'ADMIN', 'superadmin']}
                 >
                   <AdminKycReviewPage />
                 </ProtectedRoute>

@@ -121,9 +121,11 @@ export class OrderController {
     @Param('id', ParseObjectIdPipe) id: string,
     @Body() updateDto: UpdateEntityOrderStatusDto,
     @Req() req: any,
-    @Body('ownerId') ownerId?: string,
   ) {
-    const userId = req.user?.id || req.user?.sub || req.user?._id || ownerId;
+    const userId = req.user?.id || req.user?.sub || req.user?._id;
+    if (!userId) {
+      throw new UnauthorizedException('User not authenticated');
+    }
     return this.orderService.updateEntityOrderStatus(userId, id, updateDto, req.user);
   }
 
@@ -183,14 +185,12 @@ export class OrderController {
     description: 'Lists all entity sub-orders belonging to the authenticated merchant',
   })
   @ApiResponse({ status: HttpStatus.OK, description: 'Vendor orders list' })
-  async getMerchantOrders(@Req() req: any) {
+  async getMerchantOrders(@Req() req: any, @Query() query: any) {
     const effectiveOwnerId = req.user?.id || req.user?.sub || req.user?._id;
-    const sellingEntityId = req.user?.sellingEntityId;
-    return this.orderService.getEntityOrders(
-      effectiveOwnerId,
-      sellingEntityId,
-      req.user,
-    );
+    if (!effectiveOwnerId) {
+      throw new UnauthorizedException('User not authenticated');
+    }
+    return this.orderService.getMerchantOrders(effectiveOwnerId, req.user, query);
   }
 
   @ApiBearerAuth('JWT-auth')
@@ -205,12 +205,14 @@ export class OrderController {
   @ApiResponse({ status: HttpStatus.OK, description: 'Vendor orders list' })
   async getEntityOrders(
     @Param('sellingEntityId', ParseObjectIdPipe) sellingEntityId: string,
-    @Query('ownerId') ownerId: string,
     @Req() req: any,
+    @Query() query?: any,
   ) {
-    // Prioritize authenticated user ID over query parameter
-    const effectiveOwnerId = req.user?.id || req.user?.sub || req.user?._id || ownerId;
-    return this.orderService.getEntityOrders(effectiveOwnerId, sellingEntityId, req.user);
+    const effectiveOwnerId = req.user?.id || req.user?.sub || req.user?._id;
+    if (!effectiveOwnerId) {
+      throw new UnauthorizedException('User not authenticated');
+    }
+    return this.orderService.getEntityOrders(effectiveOwnerId, sellingEntityId, req.user, query);
   }
 
   @ApiBearerAuth('JWT-auth')

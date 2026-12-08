@@ -150,6 +150,19 @@ export class BrandService {
     const skip = (page - 1) * limit;
 
     const filter: any = { isDeleted: { $ne: true } };
+
+    // Apply active brand restrictions for non-admin callers
+    if (!this.isPlatformAdmin(user)) {
+      if (user?.sellingEntityId) {
+        filter.$or = [
+          { isActive: true },
+          { sellingEntityId: new Types.ObjectId(user.sellingEntityId.toString()) },
+        ];
+      } else {
+        filter.isActive = true;
+      }
+    }
+
     if (query.search && typeof query.search === 'string' && query.search.trim()) {
       filter.name = {
         $regex: new RegExp(this.escapeRegex(query.search.trim()), 'i'),
@@ -190,6 +203,23 @@ export class BrandService {
     if (!brand) {
       throw new NotFoundException(`Brand with ID ${id} not found`);
     }
+
+    if (brand.isActive === false) {
+      const isPlatformAdmin = this.isPlatformAdmin(user);
+      const isOwner = Boolean(
+        user?.sellingEntityId &&
+          brand.sellingEntityId &&
+          user.sellingEntityId.toString() ===
+            (brand.sellingEntityId._id
+              ? brand.sellingEntityId._id.toString()
+              : brand.sellingEntityId.toString()),
+      );
+
+      if (!isPlatformAdmin && !isOwner) {
+        throw new NotFoundException('العلامة التجارية المطلوبة غير موجودة');
+      }
+    }
+
     return typeof (brand as any)?.toObject === 'function'
       ? (brand as any).toObject()
       : brand;

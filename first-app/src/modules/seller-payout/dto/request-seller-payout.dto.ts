@@ -19,5 +19,9 @@ export class RequestSellerPayoutDto {
   @IsOptional()
   @IsString()
   notes?: string;
+
+  @IsOptional()
+  @IsString()
+  idempotencyKey?: string;
 }
 

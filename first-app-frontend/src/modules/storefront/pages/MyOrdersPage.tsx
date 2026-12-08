@@ -95,33 +95,35 @@ export const MyOrdersPage: React.FC = () => {
   };
 
   // Fetch Customer Orders
-  const { data: orders = [], isLoading: isLoadingOrders, isError: isErrorOrders } = useQuery<CustomerOrder[]>({
+  const {
+    data: orders = [],
+    isLoading: isLoadingOrders,
+    isError: isErrorOrders,
+    refetch: refetchOrders,
+  } = useQuery<CustomerOrder[]>({
     queryKey: ['my-orders', user?.id],
     enabled: Boolean(user?.id),
     queryFn: async () => {
-      try {
-        const res = await apiClient.get(`/orders/my-orders/${user?.id}`);
-        return Array.isArray(res.data?.data)
-          ? res.data.data
-          : Array.isArray(res.data)
-          ? res.data
-          : [];
-      } catch {
-        return [];
-      }
+      const res = await apiClient.get(`/orders/my-orders/${user?.id}`);
+      return Array.isArray(res.data?.data)
+        ? res.data.data
+        : Array.isArray(res.data)
+        ? res.data
+        : [];
     },
   });
 
   // Fetch Customer Return Requests
-  const { data: returns = [], isLoading: isLoadingReturns } = useQuery<ReturnRequest[]>({
+  const {
+    data: returns = [],
+    isLoading: isLoadingReturns,
+    isError: isErrorReturns,
+    refetch: refetchReturns,
+  } = useQuery<ReturnRequest[]>({
     queryKey: ['my-returns', user?.id],
     enabled: Boolean(user?.id),
     queryFn: async () => {
-      try {
-        return await returnApi.getMyReturns();
-      } catch {
-        return [];
-      }
+      return await returnApi.getMyReturns();
     },
   });
 
@@ -230,12 +232,32 @@ export const MyOrdersPage: React.FC = () => {
             تم التوصيل بنجاح
           </span>
         );
+      case 'PENDING_PAYMENT':
+        return (
+          <span className="inline-flex items-center gap-1 bg-amber-50 text-amber-700 text-xs font-bold px-2.5 py-1 rounded-full border border-amber-200">
+            <Clock className="w-3.5 h-3.5 text-amber-600" />
+            بانتظار الدفع
+          </span>
+        );
+      case 'PAID':
+        return (
+          <span className="inline-flex items-center gap-1 bg-emerald-50 text-emerald-700 text-xs font-bold px-2.5 py-1 rounded-full border border-emerald-200">
+            <CreditCard className="w-3.5 h-3.5 text-emerald-600" />
+            تم الدفع
+          </span>
+        );
       case 'SHIPPED':
-      case 'PARTIALLY_FULFILLED':
         return (
           <span className="inline-flex items-center gap-1 bg-blue-50 text-blue-700 text-xs font-bold px-2.5 py-1 rounded-full border border-blue-200">
             <Truck className="w-3.5 h-3.5" />
             تم الشحن
+          </span>
+        );
+      case 'PARTIALLY_FULFILLED':
+        return (
+          <span className="inline-flex items-center gap-1 bg-indigo-50 text-indigo-700 text-xs font-bold px-2.5 py-1 rounded-full border border-indigo-200">
+            <Truck className="w-3.5 h-3.5 text-indigo-600" />
+            تم الشحن جزئياً
           </span>
         );
       case 'PROCESSING':
@@ -361,9 +383,17 @@ export const MyOrdersPage: React.FC = () => {
               <span className="text-xs font-bold">جارٍ تحميل قائمة الطلبات...</span>
             </div>
           ) : isErrorOrders ? (
-            <div className="bg-rose-50 border border-rose-200 text-rose-700 p-6 rounded-2xl flex items-center gap-3">
-              <AlertCircle className="w-5 h-5 shrink-0 text-rose-500" />
-              <span className="text-xs font-bold">تعذر تحميل الطلبات، يرجى المحاولة لاحقاً</span>
+            <div className="bg-rose-50 border border-rose-200 text-rose-700 p-6 rounded-2xl flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <AlertCircle className="w-5 h-5 shrink-0 text-rose-500" />
+                <span className="text-xs font-bold">تعذر تحميل الطلبات، يرجى المحاولة لاحقاً</span>
+              </div>
+              <button
+                onClick={() => refetchOrders()}
+                className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold transition cursor-pointer"
+              >
+                إعادة المحاولة
+              </button>
             </div>
           ) : orders.length === 0 ? (
             <div className="bg-white rounded-3xl border border-slate-200 p-12 text-center space-y-4 shadow-sm">
@@ -460,28 +490,55 @@ export const MyOrdersPage: React.FC = () => {
                           {order.entityOrders.map((eo) => (
                             <div
                               key={eo._id}
-                              className="bg-slate-50/70 p-3 rounded-xl border border-slate-200/60 flex flex-wrap items-center justify-between gap-2"
+                              className="bg-slate-50/70 p-3 rounded-xl border border-slate-200/60 space-y-2"
                             >
-                              <div className="flex items-center gap-2">
-                                <Package className="w-4 h-4 text-slate-400" />
-                                <span className="font-mono text-slate-600 text-[11px]">#{eo._id.slice(-6)}</span>
-                                <span className="font-bold text-slate-700">
-                                  ({eo.items?.length || 0} منتجات)
-                                </span>
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex items-center gap-2">
+                                  <Package className="w-4 h-4 text-slate-400" />
+                                  <span className="font-mono text-slate-600 text-[11px]">#{eo._id.slice(-6)}</span>
+                                  <span className="font-bold text-slate-700">
+                                    ({eo.items?.length || 0} منتجات)
+                                  </span>
+                                  {typeof eo.subtotal === 'number' && (
+                                    <span className="font-mono font-bold text-slate-700 text-[11px]">
+                                      • {eo.subtotal.toFixed(2)} ج.م
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div className="flex items-center gap-2">
+                                  {getStatusBadge(eo.status)}
+                                  {eo.status?.toUpperCase() === 'DELIVERED' && (
+                                    <button
+                                      onClick={() => handleOpenReturnModal(order, eo)}
+                                      className="px-3 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-lg text-xs font-bold transition flex items-center gap-1 cursor-pointer"
+                                    >
+                                      <RotateCcw className="w-3 h-3" />
+                                      <span>طلب إرجاع</span>
+                                    </button>
+                                  )}
+                                </div>
                               </div>
 
-                              <div className="flex items-center gap-2">
-                                {getStatusBadge(eo.status)}
-                                {eo.status?.toUpperCase() === 'DELIVERED' && (
-                                  <button
-                                    onClick={() => handleOpenReturnModal(order, eo)}
-                                    className="px-3 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-lg text-xs font-bold transition flex items-center gap-1 cursor-pointer"
-                                  >
-                                    <RotateCcw className="w-3 h-3" />
-                                    <span>طلب إرجاع</span>
-                                  </button>
-                                )}
-                              </div>
+                              {eo.items && eo.items.length > 0 && (
+                                <div className="bg-white rounded-lg p-2 divide-y divide-slate-100 border border-slate-100">
+                                  {eo.items.map((item, idx) => {
+                                    const lineTotal =
+                                      item.totalPrice ??
+                                      (item.unitPrice ?? item.price ?? 0) * (item.quantity || 1);
+                                    return (
+                                      <div key={idx} className="py-1.5 flex justify-between items-center text-slate-700">
+                                        <span className="font-medium">
+                                          {item.title || item.titleSnapshot || `منتج (${item.sku})`} × {item.quantity}
+                                        </span>
+                                        <span className="font-bold font-mono text-[11px]">
+                                          {lineTotal.toFixed(2)} ج.م
+                                        </span>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
                             </div>
                           ))}
                         </div>
@@ -510,7 +567,7 @@ export const MyOrdersPage: React.FC = () => {
                         )}
 
                         {/* Main return button if delivered and has entityOrders */}
-                        {isDelivered && (
+                        {isDelivered && order.entityOrders && order.entityOrders.length > 0 && (
                           <button
                             onClick={() => handleOpenReturnModal(order)}
                             className="px-4 py-2 bg-slate-900 hover:bg-blue-600 text-white rounded-xl text-xs font-bold transition flex items-center gap-1.5 shadow-sm cursor-pointer"
@@ -537,6 +594,19 @@ export const MyOrdersPage: React.FC = () => {
               <Loader2 className="w-8 h-8 animate-spin text-blue-600" />
               <span className="text-xs font-bold">جارٍ تحميل قائمة المرتجعات...</span>
             </div>
+          ) : isErrorReturns ? (
+            <div className="bg-rose-50 border border-rose-200 text-rose-700 p-6 rounded-2xl flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <AlertCircle className="w-5 h-5 shrink-0 text-rose-500" />
+                <span className="text-xs font-bold">تعذر تحميل طلبات الإرجاع، يرجى المحاولة لاحقاً</span>
+              </div>
+              <button
+                onClick={() => refetchReturns()}
+                className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold transition cursor-pointer"
+              >
+                إعادة المحاولة
+              </button>
+            </div>
           ) : returns.length === 0 ? (
             <div className="bg-white rounded-3xl border border-slate-200 p-12 text-center space-y-3 shadow-sm">
               <RotateCcw className="w-12 h-12 text-slate-300 mx-auto" />
@@ -560,7 +630,10 @@ export const MyOrdersPage: React.FC = () => {
                         </span>
                         <span className="text-slate-300">|</span>
                         <span className="text-xs text-slate-500">
-                          بتاريخ {new Date(ret.createdAt).toLocaleDateString('ar-EG')}
+                          بتاريخ{' '}
+                          {ret.createdAt && !Number.isNaN(new Date(ret.createdAt).getTime())
+                            ? new Date(ret.createdAt).toLocaleDateString('ar-EG')
+                            : 'حديثاً'}
                         </span>
                       </div>
                     </div>
@@ -647,7 +720,15 @@ export const MyOrdersPage: React.FC = () => {
                 <label className="font-bold text-slate-700 block">حدد المنتج المراد إرجاعه: *</label>
                 <select
                   value={selectedItemSku}
-                  onChange={(e) => setSelectedItemSku(e.target.value)}
+                  onChange={(e) => {
+                    const nextSku = e.target.value;
+                    setSelectedItemSku(nextSku);
+                    const nextMax =
+                      (selectedEntityOrder.items || selectedOrder.items || []).find(
+                        (i) => i.sku === nextSku
+                      )?.quantity || 1;
+                    setReturnQuantity((prev) => Math.min(nextMax, Math.max(1, prev)));
+                  }}
                   className="w-full p-2.5 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 bg-slate-50"
                   required
                 >
@@ -671,7 +752,14 @@ export const MyOrdersPage: React.FC = () => {
                     )?.quantity || 1
                   }
                   value={returnQuantity}
-                  onChange={(e) => setReturnQuantity(Math.max(1, parseInt(e.target.value) || 1))}
+                  onChange={(e) => {
+                    const maxQty =
+                      (selectedEntityOrder.items || selectedOrder.items || []).find(
+                        (i) => i.sku === selectedItemSku
+                      )?.quantity || 1;
+                    const parsed = parseInt(e.target.value, 10) || 1;
+                    setReturnQuantity(Math.min(maxQty, Math.max(1, parsed)));
+                  }}
                   className="w-full p-2.5 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 bg-slate-50 font-mono"
                   required
                 />

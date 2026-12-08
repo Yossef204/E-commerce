@@ -23,6 +23,8 @@ import { Types } from 'mongoose';
 import { ReturnService } from './return.service';
 import { CreateReturnRequestDto } from './dto/create-return-request.dto';
 import { InspectReturnRequestDto } from './dto/inspect-return-request.dto';
+import { ConfirmCashRefundDto } from './dto/confirm-cash-refund.dto';
+import { ReconcileRestockDto } from './dto/reconcile-restock.dto';
 import { AuthenticationGuard } from '../../common/guards/authentication.guard';
 import { permissions } from '../../common/decorators/permissions.decorator';
 import { Permission } from '../../common/enums/permission.enum';
@@ -177,5 +179,49 @@ export class ReturnController {
   async processRefund(@Req() req: any, @Param('id', ParseObjectIdPipe) returnId: string) {
     const userId = req.user?.id || req.user?.sub || req.user?._id;
     return this.returnService.processRefund(userId, returnId, req.user);
+  }
+
+  /**
+   * Platform Admin confirms physical cash disbursement for Cash-on-Delivery return
+   */
+  @Auditable({ targetEntity: 'Return', action: AuditActionEnum.REFUND_TRIGGERED })
+  @permissions(Permission.REFUND_EXECUTE)
+  @Post(':id/confirm-cash-refund')
+  @ApiOperation({
+    summary: 'Confirm manual cash disbursement for COD return',
+    description: 'Platform Admin confirms physical cash disbursement with receipt number for COD return',
+  })
+  @ApiParam({ name: 'id', description: 'ReturnRequest MongoDB ObjectId' })
+  @ApiResponse({ status: HttpStatus.OK, description: 'Cash refund confirmed and return finalized' })
+  async confirmCashRefund(
+    @Req() req: any,
+    @Param('id', ParseObjectIdPipe) returnId: string,
+    @Body() dto: ConfirmCashRefundDto,
+  ) {
+    const userId = req.user?.id || req.user?.sub || req.user?._id;
+    return this.returnService.confirmManualCashRefund(userId, returnId, dto, req.user);
+  }
+
+  /**
+   * Reconcile restock item manually with audited physical count verification
+   */
+  @Auditable({ targetEntity: 'Return', action: AuditActionEnum.STATUS_CHANGE })
+  @permissions(Permission.REFUND_EXECUTE)
+  @Patch(':id/items/:sku/reconcile-restock')
+  @ApiOperation({
+    summary: 'Manually reconcile returned item restock status',
+    description: 'Reconcile quarantined restock status with audited physical warehouse verification or retired custody',
+  })
+  @ApiParam({ name: 'id', description: 'ReturnRequest MongoDB ObjectId' })
+  @ApiParam({ name: 'sku', description: 'Item SKU' })
+  @ApiResponse({ status: HttpStatus.OK, description: 'Item restock status reconciled' })
+  async reconcileRestock(
+    @Req() req: any,
+    @Param('id', ParseObjectIdPipe) returnId: string,
+    @Param('sku') sku: string,
+    @Body() dto: ReconcileRestockDto,
+  ) {
+    const userId = req.user?.id || req.user?.sub || req.user?._id;
+    return this.returnService.reconcileRestockItem(userId, returnId, sku, dto, req.user);
   }
 }

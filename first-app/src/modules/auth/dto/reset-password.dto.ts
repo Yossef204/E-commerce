@@ -1,5 +1,5 @@
-import { ApiProperty } from '@nestjs/swagger';
-import { IsNotEmpty, IsString, Matches, MinLength } from 'class-validator';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { IsNotEmpty, IsOptional, IsString, Matches, MinLength } from 'class-validator';
 
 export class ResetPasswordDto {
   @ApiProperty({
@@ -19,4 +19,19 @@ export class ResetPasswordDto {
     },
   )
   newPassword: string;
+
+  @ApiPropertyOptional({
+    description:
+      'رمز استعادة كلمة المرور المؤقت (في حال تمريره في جسم الطلب بدلاً من ترويسة Authorization)',
+  })
+  @IsOptional()
+  @IsString({ message: 'رمز الاستعادة يجب أن يكون نصاً' })
+  resetToken?: string;
+
+  @ApiPropertyOptional({
+    description: 'البريد الإلكتروني الاختياري المرتبط بالطلب',
+  })
+  @IsOptional()
+  @IsString()
+  email?: string;
 }

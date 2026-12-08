@@ -45,6 +45,8 @@ import { StockReservationRepo } from '../../models/inventory/stock-reservation.r
 import { PaymentOutboxService } from './payment-outbox.service';
 import { PaymentAttemptRepo } from '../../models/payment/payment-attempt.repository';
 import { PaymentAttemptStatusEnum } from '../../models/payment/payment-attempt.schema';
+import { SellingEntityRepo } from '../../models/selling-entity/selling-entity.repository';
+import { MerchantEligibilityService } from '../selling-entity/merchant-eligibility.service';
 import {
   parseAndValidateAllowedOrigins,
   validateFrontendOrigin,
@@ -103,6 +105,8 @@ export class PaymentWebhookController implements OnModuleInit {
     private readonly paymentAttemptRepo: PaymentAttemptRepo,
     private readonly inventoryRepo: InventoryRepo,
     private readonly stockReservationRepo: StockReservationRepo,
+    @Optional() private readonly merchantEligibilityService?: MerchantEligibilityService,
+    @Optional() private readonly sellingEntityRepo?: SellingEntityRepo,
   ) {}
 
   /**
@@ -373,23 +377,35 @@ export class PaymentWebhookController implements OnModuleInit {
           status: 'PROCESSED_SUCCESS',
         };
       } else {
+        if (isPending) {
+          this.logger.log(
+            `Payment webhook indicated pending authorization for transaction: ${transactionId}. Preserving non-terminal receipt state.`,
+          );
+          return {
+            success: true,
+            gateway: normalizedGateway,
+            transactionId,
+            status: 'PENDING',
+          };
+        }
+
         await this.processFailedPayment(transactionId, orderIdentifier, body);
         await this.webhookReceiptRepo.markFailed(
           activeReceipt._id,
-          isPending ? 'Pending payment authorization' : 'Declined by provider',
+          'Declined by provider',
           false,
           activeReceipt.fencingToken,
           ownerToken,
         );
         this.logger.warn(
-          `Payment webhook indicated ${isPending ? 'pending state' : 'failure'} for transaction: ${transactionId}`,
+          `Payment webhook indicated failure for transaction: ${transactionId}`,
         );
 
         return {
           success: true,
           gateway: normalizedGateway,
           transactionId,
-          status: isPending ? 'PENDING' : 'PROCESSED_FAILED',
+          status: 'PROCESSED_FAILED',
         };
       }
     } finally {
@@ -821,6 +837,14 @@ export class PaymentWebhookController implements OnModuleInit {
     expectedAmountCents?: number;
     actualAmountCents?: number;
   }> {
+    if (gateway !== 'paymob') {
+      return {
+        isReconciled: false,
+        reason: `No authoritative capture validator is configured for gateway "${gateway}"`,
+        mismatchType: 'PROVIDER_MISMATCH',
+      };
+    }
+
     // 1. Assert MainOrder presence and valid, positive financial source of truth
     if (
       !mainOrder ||
@@ -873,6 +897,20 @@ export class PaymentWebhookController implements OnModuleInit {
           isReconciled: false,
           reason: 'Missing Paymob transaction object (obj) in payload',
           mismatchType: 'INVALID_DATA',
+        };
+      }
+      if (!paymentAttempt) {
+        return {
+          isReconciled: false,
+          reason: 'No persisted Paymob payment attempt is associated with this transaction',
+          mismatchType: 'ORDER_MISMATCH',
+        };
+      }
+      if (obj.id === undefined || obj.id === null || String(obj.id).trim() === '') {
+        return {
+          isReconciled: false,
+          reason: 'Missing Paymob provider transaction ID',
+          mismatchType: 'ORDER_MISMATCH',
         };
       }
 
@@ -949,20 +987,40 @@ export class PaymentWebhookController implements OnModuleInit {
       ).trim();
 
       const allowedIntegrations = [configuredCardInt, configuredWalletInt].filter(Boolean);
-      if (allowedIntegrations.length > 0) {
-        const actualIntegrationId = String(obj.integration_id || '').trim();
-        if (!actualIntegrationId || !allowedIntegrations.includes(actualIntegrationId)) {
-          return {
-            isReconciled: false,
-            reason: `Integration ID mismatch: Transaction used "${actualIntegrationId}", authorized integrations: [${allowedIntegrations.join(', ')}]`,
-            mismatchType: 'INTEGRATION_MISMATCH',
-          };
-        }
+      const actualIntegrationId = String(obj.integration_id ?? '').trim();
+      if (
+        allowedIntegrations.length === 0 ||
+        !actualIntegrationId ||
+        !allowedIntegrations.includes(actualIntegrationId)
+      ) {
+        return {
+          isReconciled: false,
+          reason: 'Paymob integration could not be matched to a configured integration',
+          mismatchType: 'INTEGRATION_MISMATCH',
+        };
+      }
+
+      if (
+        paymentAttempt?.integrationId !== undefined &&
+        String(paymentAttempt.integrationId) !== actualIntegrationId
+      ) {
+        return {
+          isReconciled: false,
+          reason: 'Paymob integration does not match the persisted payment attempt',
+          mismatchType: 'INTEGRATION_MISMATCH',
+        };
       }
 
       // 5. Paymob Order ID & Merchant Order ID Mapping Verification
       const paymobOrder = obj.order;
-      if (paymobOrder && typeof paymobOrder === 'object') {
+      if (!paymobOrder || typeof paymobOrder !== 'object') {
+        return {
+          isReconciled: false,
+          reason: 'Missing Paymob order association in transaction payload',
+          mismatchType: 'ORDER_MISMATCH',
+        };
+      }
+      {
         const paymobOrderId = Number(paymobOrder.id);
         if (!Number.isInteger(paymobOrderId) || paymobOrderId <= 0) {
           return {
@@ -1034,6 +1092,13 @@ export class PaymentWebhookController implements OnModuleInit {
               mismatchType: 'ORDER_MISMATCH',
             };
           }
+        }
+        if (!paymentAttempt.providerOrderId) {
+          return {
+            isReconciled: false,
+            reason: 'Persisted payment attempt is missing its Paymob order ID',
+            mismatchType: 'ORDER_MISMATCH',
+          };
         }
       } else {
         // Backward compatibility fallback for legacy records
@@ -1225,6 +1290,23 @@ export class PaymentWebhookController implements OnModuleInit {
           _id: paymentAttempt.paymentId,
         });
       }
+    }
+
+    // New Paymob captures must correlate to the persisted attempt. Do not fall back
+    // to order-number-only correlation for a financial success transition.
+    if (!paymentAttempt) {
+      return {
+        success: false,
+        reason: 'No persisted Paymob payment attempt matches this transaction',
+        mismatchType: 'ORDER_MISMATCH',
+      };
+    }
+    if (String(obj.id ?? '') !== String(transactionId)) {
+      return {
+        success: false,
+        reason: 'Provider transaction ID does not match the transaction payload',
+        mismatchType: 'ORDER_MISMATCH',
+      };
     }
 
     // 2. Legacy fallback if PaymentAttempt was not found (historical records)
@@ -1660,12 +1742,57 @@ export class PaymentWebhookController implements OnModuleInit {
               );
             }
 
-            // Transition vendor sub-orders to CONFIRMED
-            await this.entityOrderRepo.updateMany(
-              { mainOrderId: mainOrder._id },
-              { $set: { status: EntityOrderStatusEnum.CONFIRMED } },
-              { session },
-            );
+            // Transition vendor sub-orders according to operational merchant eligibility
+            if (!this.merchantEligibilityService) {
+              // Backward-compatibility: if service not injected, transition all vendor sub-orders
+              await this.entityOrderRepo.updateMany(
+                { mainOrderId: mainOrder._id },
+                { $set: { status: EntityOrderStatusEnum.CONFIRMED } },
+                { session },
+              );
+            } else {
+              for (const eo of entityOrders) {
+                let isMerchantEligible = true;
+                if (eo.sellingEntityId) {
+                  const check = await this.merchantEligibilityService.validateEntity(
+                    eo.sellingEntityId,
+                    session,
+                  );
+                  isMerchantEligible = check.isEligible;
+                }
+
+                if (isMerchantEligible) {
+                  await this.entityOrderRepo.updateOne(
+                    { _id: eo._id },
+                    {
+                      $set: { status: EntityOrderStatusEnum.CONFIRMED },
+                      $push: {
+                        statusHistory: {
+                          status: EntityOrderStatusEnum.CONFIRMED,
+                          updatedAt: new Date(),
+                          note: 'تم تأكيد استلام الدفع الإلكتروني بنجاح وجاري تجهيز الطلب',
+                        },
+                      },
+                    },
+                    { session },
+                  );
+                } else {
+                  await this.entityOrderRepo.updateOne(
+                    { _id: eo._id },
+                    {
+                      $push: {
+                        statusHistory: {
+                          status: eo.status || EntityOrderStatusEnum.PENDING,
+                          updatedAt: new Date(),
+                          note: 'تم تجميد تأكيد الطلب الفرعي لأن التاجر قيد الإيقاف من قبل الإدارة',
+                        },
+                      },
+                    },
+                    { session },
+                  );
+                }
+              }
+            }
 
             // Enqueue durable Transactional Outbox event
             await this.outboxService.enqueue(

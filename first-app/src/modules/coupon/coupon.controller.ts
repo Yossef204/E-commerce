@@ -24,12 +24,13 @@ import { PermissionEnum } from '../../common/enums/permissions.enum';
 import { Auditable } from '../../common/decorators/auditable.decorator';
 import { AuditActionEnum } from '../../common/enums/audit-action.enum';
 import { ParseObjectIdPipe } from '../../common/pipes/parse-object-id.pipe';
+import { ApiBearerAuth } from '@nestjs/swagger';
 
+@ApiBearerAuth('JWT-auth')
 @UsePipes(new ValidationPipe({ whitelist: true, transform: true }))
 @Controller('coupons')
 export class CouponController {
   constructor(private readonly couponService: CouponService) {}
-
   @Auditable({ targetEntity: 'Coupon', action: AuditActionEnum.CREATE })
   @UseGuards(AuthenticationGuard)
   @permissions(PermissionEnum.COUPONS_MANAGE_OWN)

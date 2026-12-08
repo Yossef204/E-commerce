@@ -6,11 +6,15 @@ import {
   Logger,
   NotFoundException,
   Optional,
+  ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { Connection, Types } from 'mongoose';
 import { InjectConnection } from '@nestjs/mongoose';
+import { isMockEnvAllowed } from '../../common/utils/production-payment-guard.util';
 import { runSafeTransaction } from '../../common/utils/transaction.util';
+import { assertConditionalTransition } from '../../common/utils/conditional-transition.util';
+import { PaymentOutboxRepo } from '../../models/payment/payment-outbox.repository';
 import { PaymentRepo } from '../../models/payment/payment.repository';
 import { EscrowRepo } from '../../models/escrow/escrow.repository';
 import { PayoutRepo } from '../../models/payout/payout.repository';
@@ -47,6 +51,7 @@ import { InventoryRepo } from '../../models/inventory/inventory.repository';
 import { StockReservationRepo } from '../../models/inventory/stock-reservation.repository';
 import { SellingEntityRepo } from '../../models/selling-entity/selling-entity.repository';
 import { validateMonetaryAmount } from '../../common/utils/financial-precision.util';
+import { MerchantEligibilityService } from '../selling-entity/merchant-eligibility.service';
 
 @Injectable()
 export class PaymentService {
@@ -67,207 +72,39 @@ export class PaymentService {
     @Optional() @InjectConnection() private readonly connection?: Connection,
     @Optional() private readonly paymentAttemptRepo?: PaymentAttemptRepo,
     @Optional() private readonly stockReservationRepo?: StockReservationRepo,
+    @Optional() private readonly merchantEligibilityService?: MerchantEligibilityService,
+    @Optional() private readonly paymentOutboxRepo?: PaymentOutboxRepo,
   ) {}
 
   public async processPayment(dto: ProcessPaymentDto, customerId: string) {
-    // 1. Idempotency Check
-    const existingPayment = await this.paymentRepo.getOne({
-      idempotencyKey: dto.idempotencyKey,
-    });
-    if (existingPayment) {
-      return {
-        message: 'Payment already processed (Idempotent response)',
-        payment: existingPayment,
-      };
-    }
+    // Keep the legacy route and DTO for compatibility, but this path has no
+    // authoritative provider confirmation and must never mutate financial state.
+    void dto;
+    void customerId;
+    throw new ServiceUnavailableException(
+      'This payment endpoint cannot confirm a provider transaction. Use the provider payment flow.',
+    );
+  }
 
-    // 2. Fetch Main Order
-    const mainOrder = await this.mainOrderRepo.getOne({
-      _id: new Types.ObjectId(dto.mainOrderId),
-      customerId: new Types.ObjectId(customerId),
-    });
-
-    if (!mainOrder) {
-      throw new NotFoundException(`Main Order #${dto.mainOrderId} not found.`);
-    }
-
-    if (mainOrder.status !== MainOrderStatusEnum.PENDING_PAYMENT) {
-      throw new BadRequestException(
-        `Main Order #${dto.mainOrderId} is in status '${mainOrder.status}' and cannot be paid.`,
-      );
-    }
-
-    // 3. Fetch Entity Orders
-    const entityOrders = await this.entityOrderRepo.getAll({
-      mainOrderId: mainOrder._id,
-    });
-
-    if (!entityOrders || entityOrders.length === 0) {
-      throw new BadRequestException(
-        `No entity sub-orders found for Main Order #${dto.mainOrderId}.`,
-      );
-    }
-
-    // 4. Record Payment (Gateway Simulation)
-    const transactionId = `TXN-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
-
-    const paymentResult = await runSafeTransaction(
-      this.connection,
-      async (session) => {
-        const options = session ? { session } : undefined;
-        const passOptions = session ? [{ session }] : [];
-
-        // Assert order is still PENDING_PAYMENT within transaction
-        const freshOrder = await this.mainOrderRepo.getOne(
-          { _id: mainOrder._id, status: MainOrderStatusEnum.PENDING_PAYMENT },
-          undefined,
-          ...passOptions,
-        );
-        if (!freshOrder) {
-          throw new ConflictException(
-            `Main Order #${dto.mainOrderId} status has changed or is no longer PENDING_PAYMENT`,
-          );
-        }
-
-        const payment = await this.paymentRepo.create(
-          {
-            mainOrderId: mainOrder._id,
-            customerId: new Types.ObjectId(customerId),
-            amount: mainOrder.totalAmount,
-            currency: 'USD',
-            paymentMethod: dto.paymentMethod,
-            status: PaymentStatusEnum.CAPTURED,
-            transactionId,
-            idempotencyKey: dto.idempotencyKey,
-          },
-          options,
-        );
-
-        // 5. Update MainOrder Status to PAID (conditional on allowable pending state)
-        const updatedMainOrder = await this.mainOrderRepo.updateOne(
-          {
-            _id: mainOrder._id,
-            status: MainOrderStatusEnum.PENDING_PAYMENT,
-          },
-          { status: MainOrderStatusEnum.PAID },
-          ...passOptions,
-        );
-        if (!updatedMainOrder) {
-          throw new ConflictException(
-            `Failed to transition Main Order #${dto.mainOrderId} to PAID`,
-          );
-        }
-
-        // 6. Update EntityOrders Status to CONFIRMED, commit stock, and create Escrow Entries
-        const createdEscrows: any[] = [];
-        for (const entityOrder of entityOrders) {
-          const updatedEntityOrder = await this.entityOrderRepo.updateOne(
-            {
-              _id: entityOrder._id,
-              status: { $in: [EntityOrderStatusEnum.PENDING, EntityOrderStatusEnum.CONFIRMED] },
-            },
-            {
-              status: EntityOrderStatusEnum.CONFIRMED,
-              $push: {
-                statusHistory: {
-                  status: EntityOrderStatusEnum.CONFIRMED,
-                  updatedAt: new Date(),
-                  note: 'Payment captured successfully',
-                },
-              },
-            },
-            ...passOptions,
-          );
-          if (!updatedEntityOrder) {
-            throw new ConflictException(
-              `Failed to transition Entity Order #${entityOrder._id} to CONFIRMED`,
-            );
-          }
-
-          // Commit reserved stock atomically
-          for (const item of entityOrder.items) {
-            if (this.stockReservationRepo) {
-              const comm = await this.stockReservationRepo.commitReservationAtomic(
-                mainOrder._id,
-                item.sku,
-                ...passOptions,
-              );
-              if (!comm) {
-                throw new ConflictException(
-                  `Failed to commit reservation for SKU ${item.sku}: not in RESERVED state`,
-                );
-              }
-              const commStock = await this.inventoryRepo.commitStockAtomic(
-                item.sku,
-                item.quantity,
-                ...passOptions,
-              );
-              if (!commStock) {
-                throw new ConflictException(
-                  `Failed to commit stock for SKU ${item.sku}: insufficient reservedStock`,
-                );
-              }
-            } else {
-              const commStock = await this.inventoryRepo.commitStockAtomic(
-                item.sku,
-                item.quantity,
-                ...passOptions,
-              );
-              if (!commStock) {
-                throw new ConflictException(
-                  `Failed to commit stock for SKU ${item.sku}: insufficient reservedStock`,
-                );
-              }
-            }
-          }
-
-          const escrowData = this.paymentFactory.buildEscrowEntry(
-            mainOrder._id,
-            entityOrder._id,
-            entityOrder.sellingEntityId,
-            entityOrder.subtotal,
-          );
-
-          const escrowDoc = await this.escrowRepo.create(escrowData, options);
-          createdEscrows.push(escrowDoc);
-        }
-
-        return { payment, createdEscrows };
-      },
-      this.logger,
+  private async executeTransactional<T>(
+    work: (session?: any) => Promise<T>,
+  ): Promise<T> {
+    const hasMongoTopology = Boolean(
+      (this.connection as any)?.client?.topology?.description ||
+      (this.connection as any)?.getClient?.()?.topology?.description,
     );
 
-    // 7. Emit Non-Blocking Events
-    this.eventEmitter.emit(
-      'payment.received',
-      new PaymentReceivedEvent(
-        paymentResult.payment._id.toString(),
-        mainOrder._id.toString(),
-        customerId,
-        paymentResult.payment.amount,
-      ),
-    );
-
-    this.eventEmitter.emit(
-      'audit.log',
-      new AuditLogEvent(
-        customerId,
-        AuditActionEnum.STATUS_CHANGE,
-        'Payment',
-        paymentResult.payment._id.toString(),
-        undefined,
-        { status: paymentResult.payment.status, amount: paymentResult.payment.amount },
-      ),
-    );
-
-    return {
-      message: 'Payment processed successfully',
-      payment: paymentResult.payment,
-      escrowEntriesCreated: paymentResult.createdEscrows.length,
-    };
+    if (hasMongoTopology) {
+      return runSafeTransaction(this.connection, work, this.logger);
+    } else {
+      return work();
+    }
   }
 
   public async releaseEscrow(dto: ReleaseEscrowDto) {
+    if (!dto.entityOrderId || !Types.ObjectId.isValid(dto.entityOrderId)) {
+      throw new BadRequestException(`Invalid entityOrderId: ${dto.entityOrderId}`);
+    }
     const escrow = await this.escrowRepo.getOne({
       entityOrderId: new Types.ObjectId(dto.entityOrderId),
     });
@@ -278,7 +115,10 @@ export class PaymentService {
       );
     }
 
-    if (escrow.status === EscrowStatusEnum.RELEASED) {
+    if (
+      escrow.status === EscrowStatusEnum.RELEASED ||
+      escrow.status === EscrowStatusEnum.SETTLED
+    ) {
       return {
         message: 'Escrow already released',
         escrow,
@@ -291,34 +131,154 @@ export class PaymentService {
       );
     }
 
-    const updatedEscrow = await this.escrowRepo.updateOne(
-      { _id: escrow._id },
-      {
+    if (!escrow.sellingEntityId || !Types.ObjectId.isValid(escrow.sellingEntityId.toString())) {
+      throw new BadRequestException(
+        `Escrow document for Entity Order #${dto.entityOrderId} is missing a valid sellingEntityId. Release blocked.`,
+      );
+    }
+
+    if (!this.merchantEligibilityService) {
+      throw new ServiceUnavailableException(
+        'Merchant eligibility service is unavailable. Release blocked.',
+      );
+    }
+
+    if (!this.paymentOutboxRepo && process.env.NODE_ENV === 'production') {
+      throw new ServiceUnavailableException(
+        'Durable PaymentOutboxRepo is required for escrow release in production.',
+      );
+    }
+
+    await this.merchantEligibilityService.assertEntityEligible(escrow.sellingEntityId);
+
+    const txResult = await this.executeTransactional(async (session) => {
+      const options = session ? { session } : undefined;
+      const escrowModel =
+        typeof (this.escrowRepo as any).model?.updateOne === 'function'
+          ? (this.escrowRepo as any).model
+          : (this.escrowRepo as any);
+      await assertConditionalTransition(
+        escrowModel,
+        { _id: escrow._id, status: EscrowStatusEnum.HELD },
+        {
+          $set: {
+            status: EscrowStatusEnum.RELEASED,
+            releasedAt: new Date(),
+          },
+        },
+        `Escrow #${escrow._id} is no longer in HELD status`,
+        session,
+      );
+      const updatedEscrow = (await this.escrowRepo.getOne({ _id: escrow._id }, undefined, options)) || {
+        ...escrow,
         status: EscrowStatusEnum.RELEASED,
-        releasedAt: new Date(),
-      },
-    );
+      };
 
-    const sellingEntity = await this.sellingEntityRepo.getOne({
-      _id: escrow.sellingEntityId,
+      // DEFECT-3D2-06: Atomically synchronize LedgerEntry on manual release
+      if (this.ledgerRepo?.getOne) {
+        const matchingEntry = await this.ledgerRepo.getOne(
+          {
+            entityOrderId: escrow.entityOrderId,
+            entryType: LedgerMovementTypeEnum.ORDER_CREDIT,
+          },
+          undefined,
+          options,
+        );
+
+        if (matchingEntry) {
+          if (this.ledgerRepo.model?.updateOne) {
+            await this.ledgerRepo.model.updateOne(
+              { _id: matchingEntry._id },
+              {
+                $set: {
+                  status: LedgerEntryStatusEnum.AVAILABLE,
+                  account: LedgerAccountEnum.VENDOR_PAYABLE,
+                },
+              },
+              options,
+            );
+          }
+        } else if (this.ledgerRepo.create) {
+          await this.ledgerRepo.create(
+            {
+              sellingEntityId: escrow.sellingEntityId,
+              entityOrderId: escrow.entityOrderId,
+              entryType: LedgerMovementTypeEnum.ORDER_CREDIT,
+              account: LedgerAccountEnum.VENDOR_PAYABLE,
+              type: LedgerEntryTypeEnum.CREDIT,
+              amount: escrow.netAmount,
+              currency: 'EGP',
+              status: LedgerEntryStatusEnum.AVAILABLE,
+              reference: `ESCROW-RELEASE-${escrow._id}`,
+              description: `Escrow released for Entity Order #${escrow.entityOrderId}`,
+            },
+            options,
+          );
+        }
+
+        const feeEntry = await this.ledgerRepo.getOne(
+          {
+            entityOrderId: escrow.entityOrderId,
+            entryType: LedgerMovementTypeEnum.PLATFORM_FEE_DEBIT,
+          },
+          undefined,
+          options,
+        );
+        if (feeEntry && feeEntry.status === LedgerEntryStatusEnum.HELD_ESCROW && this.ledgerRepo.model?.updateOne) {
+          await this.ledgerRepo.model.updateOne(
+            { _id: feeEntry._id },
+            { $set: { status: LedgerEntryStatusEnum.SETTLED } },
+            options,
+          );
+        }
+      }
+
+      const sellingEntity = await this.sellingEntityRepo.getOne(
+        {
+          _id: escrow.sellingEntityId,
+        },
+        undefined,
+        options,
+      );
+      const vendorOwnerId = sellingEntity?.primaryOwnerId?.toString() || '';
+
+      if (this.paymentOutboxRepo) {
+        await this.paymentOutboxRepo.enqueue(
+          {
+            eventId: `escrow-released-${escrow._id.toString()}`,
+            eventType: 'escrow.released',
+            aggregateId: dto.entityOrderId,
+            payload: {
+              entityOrderId: dto.entityOrderId,
+              sellingEntityId: escrow.sellingEntityId.toString(),
+              vendorOwnerId,
+              amount: escrow.netAmount,
+            },
+          },
+          session,
+        );
+      }
+
+      return { updatedEscrow, vendorOwnerId };
     });
-    const vendorOwnerId = sellingEntity
-      ? sellingEntity.primaryOwnerId.toString()
-      : '';
 
-    this.eventEmitter.emit(
-      'escrow.released',
-      new EscrowReleasedEvent(
-        dto.entityOrderId,
-        escrow.sellingEntityId.toString(),
-        vendorOwnerId,
-        escrow.netAmount,
-      ),
-    );
+    // Emit directly only in non-production legacy/mock test setups where no durable outbox repo is wired;
+    // in production PaymentOutboxRepo is mandatory above, so this fallback is unreachable in production.
+    if (!this.paymentOutboxRepo && process.env.NODE_ENV !== 'production') {
+      this.eventEmitter.emit(
+        'escrow.released',
+        new EscrowReleasedEvent(
+          dto.entityOrderId,
+          escrow.sellingEntityId.toString(),
+          txResult.vendorOwnerId,
+          escrow.netAmount,
+        ),
+      );
+    }
 
     return {
       message: 'Escrow funds released to vendor net balance successfully',
-      escrow: updatedEscrow,
+      escrow: txResult.updatedEscrow,
     };
   }
 
@@ -328,13 +288,81 @@ export class PaymentService {
     });
 
     if (escrow && escrow.status === EscrowStatusEnum.HELD) {
-      await this.escrowRepo.updateOne(
-        { _id: escrow._id },
-        {
-          status: EscrowStatusEnum.RELEASED,
-          releasedAt: new Date(),
-        },
-      );
+      if (!escrow.sellingEntityId || !this.merchantEligibilityService) {
+        return; // Fail closed: block release without verified seller and service
+      }
+      if (!this.paymentOutboxRepo && process.env.NODE_ENV === 'production') {
+        throw new ServiceUnavailableException(
+          'Durable PaymentOutboxRepo is required for delivery escrow release in production.',
+        );
+      }
+      try {
+        await this.merchantEligibilityService.assertEntityEligible(escrow.sellingEntityId);
+      } catch {
+        return; // Block release if merchant is ineligible
+      }
+
+      await this.executeTransactional(async (session) => {
+        const options = session ? { session } : undefined;
+        const escrowModel =
+          typeof (this.escrowRepo as any).model?.updateOne === 'function'
+            ? (this.escrowRepo as any).model
+            : (this.escrowRepo as any);
+        await assertConditionalTransition(
+          escrowModel,
+          { _id: escrow._id, status: EscrowStatusEnum.HELD },
+          {
+            $set: {
+              status: EscrowStatusEnum.RELEASED,
+              releasedAt: new Date(),
+            },
+          },
+          `Escrow #${escrow._id} is no longer in HELD status`,
+          session,
+        );
+
+        if (this.ledgerRepo?.getOne) {
+          const matchingEntry = await this.ledgerRepo.getOne(
+            {
+              entityOrderId: escrow.entityOrderId,
+              entryType: LedgerMovementTypeEnum.ORDER_CREDIT,
+            },
+            undefined,
+            options,
+          );
+
+          if (matchingEntry) {
+            if (this.ledgerRepo.model?.updateOne) {
+              await this.ledgerRepo.model.updateOne(
+                { _id: matchingEntry._id },
+                {
+                  $set: {
+                    status: LedgerEntryStatusEnum.AVAILABLE,
+                    account: LedgerAccountEnum.VENDOR_PAYABLE,
+                  },
+                },
+                options,
+              );
+            }
+          } else if (this.ledgerRepo.create) {
+            await this.ledgerRepo.create(
+              {
+                sellingEntityId: escrow.sellingEntityId,
+                entityOrderId: escrow.entityOrderId,
+                entryType: LedgerMovementTypeEnum.ORDER_CREDIT,
+                account: LedgerAccountEnum.VENDOR_PAYABLE,
+                type: LedgerEntryTypeEnum.CREDIT,
+                amount: escrow.netAmount,
+                currency: 'EGP',
+                status: LedgerEntryStatusEnum.AVAILABLE,
+                reference: `ESCROW-RELEASE-${escrow._id}`,
+                description: `Escrow released for Entity Order #${escrow.entityOrderId}`,
+              },
+              options,
+            );
+          }
+        }
+      });
     }
   }
 
@@ -349,47 +377,100 @@ export class PaymentService {
   }
 
   public async processVendorPayout(dto: ProcessPayoutDto) {
-    const sellingEntityId = new Types.ObjectId(dto.sellingEntityId);
+    return this.executeTransactional(async (session) => {
+      const options = session ? { session } : undefined;
+      const sellingEntityId = new Types.ObjectId(dto.sellingEntityId);
 
-    const releasedEscrows = await this.escrowRepo.getAll({
-      sellingEntityId,
-      status: EscrowStatusEnum.RELEASED,
-    });
+      if (this.merchantEligibilityService) {
+        await this.merchantEligibilityService.assertEntityEligible(sellingEntityId);
+      }
 
-    if (!releasedEscrows || releasedEscrows.length === 0) {
-      throw new BadRequestException(
-        `No released escrow funds available for payout to selling entity #${dto.sellingEntityId}.`,
+      const releasedEscrows = await this.escrowRepo.getAll(
+        {
+          sellingEntityId,
+          status: EscrowStatusEnum.RELEASED,
+        },
+        undefined,
+        options,
       );
-    }
 
-    const totalPayoutAmount = releasedEscrows.reduce(
-      (sum, e) => sum + e.netAmount,
-      0,
-    );
-    const escrowIds = releasedEscrows.map((e) => e._id!);
+      if (!releasedEscrows || releasedEscrows.length === 0) {
+        throw new BadRequestException(
+          `No released escrow funds available for payout to selling entity #${dto.sellingEntityId}.`,
+        );
+      }
 
-    const payoutData = this.paymentFactory.buildPayoutBatch(
-      sellingEntityId,
-      escrowIds,
-      totalPayoutAmount,
-    );
+      const totalPayoutAmount = releasedEscrows.reduce(
+        (sum, e) => sum + e.netAmount,
+        0,
+      );
+      const escrowIds = releasedEscrows.map((e) => e._id!);
 
-    const payout = await this.payoutRepo.create(payoutData);
+      const payoutData = this.paymentFactory.buildPayoutBatch(
+        sellingEntityId,
+        escrowIds,
+        totalPayoutAmount,
+      );
 
-    // Update payout status to PAID (simulated transfer)
-    await this.payoutRepo.updateOne(
-      { _id: payout._id },
-      {
-        status: PayoutStatusEnum.PAID,
-        processedAt: new Date(),
-      },
-    );
+      const payout = await this.payoutRepo.create(payoutData, options);
 
-    return {
-      message: 'Vendor payout batch processed successfully',
-      payout,
-      escrowItemsCompiled: escrowIds.length,
-    };
+      // Update payout status to PAID (simulated transfer)
+      await this.payoutRepo.updateOne(
+        { _id: payout._id },
+        {
+          status: PayoutStatusEnum.PAID,
+          processedAt: new Date(),
+        },
+        options,
+      );
+
+      // DEFECT-3D2-01: Terminal escrow settlement: Mark all processed escrows as SETTLED to prevent infinite repeat payouts
+      const escrowModel =
+        typeof (this.escrowRepo as any).model?.updateOne === 'function'
+          ? (this.escrowRepo as any).model
+          : null;
+      for (const escrow of releasedEscrows) {
+        if (escrowModel) {
+          await assertConditionalTransition(
+            escrowModel,
+            { _id: escrow._id, status: EscrowStatusEnum.RELEASED },
+            { $set: { status: EscrowStatusEnum.SETTLED } },
+            `Escrow #${escrow._id} is no longer in RELEASED status`,
+            session,
+          );
+        } else {
+          await this.escrowRepo.updateOne(
+            { _id: escrow._id, status: EscrowStatusEnum.RELEASED },
+            { status: EscrowStatusEnum.SETTLED },
+            options,
+          );
+        }
+      }
+
+      // Record PAYOUT_DEBIT in LedgerEntry so available balance reflects the settlement
+      if (this.ledgerRepo?.create) {
+        await this.ledgerRepo.create(
+          {
+            sellingEntityId,
+            account: LedgerAccountEnum.VENDOR_PAYABLE,
+            entryType: LedgerMovementTypeEnum.PAYOUT_DEBIT,
+            type: LedgerEntryTypeEnum.DEBIT,
+            amount: totalPayoutAmount,
+            currency: 'EGP',
+            status: LedgerEntryStatusEnum.SETTLED,
+            reference: `PAYOUT-BATCH-${payout._id}`,
+            description: `Vendor payout batch processed for ${escrowIds.length} escrows`,
+          },
+          options,
+        );
+      }
+
+      return {
+        message: 'Vendor payout batch processed successfully',
+        payout,
+        escrowItemsCompiled: escrowIds.length,
+      };
+    });
   }
 
   public async getSellerFinancialSummary(sellingEntityId: string) {
@@ -432,26 +513,33 @@ export class PaymentService {
       }
     }
 
-    // 2. Platform Fees: مجموع حركات PLATFORM_FEE_DEBIT لنفس الكيان
+    // 2. Platform Fees: مجموع حركات PLATFORM_FEE_DEBIT المسواة لنفس الكيان (مخصوماً منها الردود)
     const platformFeeEntries = await this.ledgerRepo.getAll({
       sellingEntityId: entityId,
       entryType: LedgerMovementTypeEnum.PLATFORM_FEE_DEBIT,
+      status: LedgerEntryStatusEnum.SETTLED,
     });
 
     let totalPlatformFees = 0;
     let totalCodPlatformFees = 0;
     for (const fee of platformFeeEntries) {
       const amt = Math.abs(fee.amount || 0);
-      totalPlatformFees += amt;
+      const isReversalCredit =
+        fee.type === LedgerEntryTypeEnum.CREDIT || (fee.amount || 0) > 0;
+      const signedAmt = isReversalCredit ? -amt : amt;
+
+      totalPlatformFees += signedAmt;
 
       const isCod =
         fee.paymentMethod === 'COD' ||
         /cod/i.test(fee.reference || '') ||
         /cod|دفع عند الاستلام|كاش/i.test(fee.description || '');
       if (isCod) {
-        totalCodPlatformFees += amt;
+        totalCodPlatformFees += signedAmt;
       }
     }
+    totalPlatformFees = Math.round(totalPlatformFees * 100) / 100;
+    totalCodPlatformFees = Math.round(totalCodPlatformFees * 100) / 100;
 
     // 3. Refund Debits: مجموع حركات REFUND_DEBIT
     const refundDebitsEntries = await this.ledgerRepo.getAll({
@@ -521,7 +609,7 @@ export class PaymentService {
     };
   }
 
-  public async requestPayout(userIdStr: string, dto: RequestPayoutDto) {
+  public async requestPayout(userIdStr: string, dto: RequestPayoutDto, callerUser?: any) {
     const requestedAmount = Number(dto.amount);
     if (isNaN(requestedAmount) || requestedAmount <= 0) {
       throw new BadRequestException('Requested payout amount must be positive');
@@ -546,7 +634,27 @@ export class PaymentService {
       throw new NotFoundException('Selling entity not found for the merchant');
     }
 
-    // Compute available balance from VENDOR_PAYABLE ledger (CREDIT - DEBIT)
+    // DEFECT-3D2-04 & DEFECT-3D2-07: Tenant authorization check
+    if (callerUser) {
+      const role = (callerUser.role || '').toLowerCase();
+      const isSuperAdmin =
+        role === 'super_admin' ||
+        role === RolesEnum.SUPER_ADMIN.toLowerCase() ||
+        callerUser.isSuperAdmin === true;
+      if (!isSuperAdmin) {
+        const callerEntityId = callerUser.sellingEntityId?.toString();
+        if (!callerEntityId || callerEntityId !== sellingEntityId.toString()) {
+          throw new ForbiddenException('You are not authorized to request payout for another merchant');
+        }
+      }
+    }
+
+    // DEFECT-3D2-05: Block suspended, rejected, or ineligible entities from payouts
+    if (this.merchantEligibilityService) {
+      await this.merchantEligibilityService.assertEntityEligible(sellingEntityId);
+    }
+
+    // DEFECT-3D2-03: Positive-magnitude accounting convention (CREDIT - DEBIT)
     const ledgerEntries = await this.ledgerRepo.getAll({
       sellingEntityId,
       account: LedgerAccountEnum.VENDOR_PAYABLE,
@@ -554,10 +662,11 @@ export class PaymentService {
 
     let availableBalance = 0;
     for (const entry of ledgerEntries) {
+      const amt = Math.abs(entry.amount || 0);
       if (entry.type === LedgerEntryTypeEnum.CREDIT) {
-        availableBalance += entry.amount;
+        availableBalance += amt;
       } else if (entry.type === LedgerEntryTypeEnum.DEBIT) {
-        availableBalance -= entry.amount;
+        availableBalance -= amt;
       }
     }
 
@@ -577,7 +686,7 @@ export class PaymentService {
       note: dto.note || 'Merchant payout request',
     } as any);
 
-    // Record DEBIT entry to hold the requested payout amount
+    // Record DEBIT entry to hold the requested payout amount with audit attribution
     await this.ledgerRepo.create({
       sellingEntityId,
       account: LedgerAccountEnum.VENDOR_PAYABLE,
@@ -585,6 +694,7 @@ export class PaymentService {
       amount: requestedAmount,
       reference: `PAYOUT-REQ-${payout._id}`,
       description: `Pending payout request holding #${payout._id}`,
+      actorId: Types.ObjectId.isValid(userIdStr) ? new Types.ObjectId(userIdStr) : undefined,
     });
 
     const newAvailableBalance = availableBalance - requestedAmount;
@@ -602,13 +712,21 @@ export class PaymentService {
    * captured transaction under manual review / conflict.
    * Also verifies monetary amount precision.
    */
-  public async validatePaymentInitiation(orderId?: string, amount?: number) {
+  public async validatePaymentInitiation(
+    orderId?: string,
+    amount?: number,
+    options?: { user?: any; currency?: string },
+  ) {
     if (amount !== undefined) {
-      validateMonetaryAmount(amount, 'EGP');
+      validateMonetaryAmount(amount, options?.currency || 'EGP');
     }
 
     if (!orderId) {
       return;
+    }
+
+    if (options && !options.user) {
+      throw new ForbiddenException('Authentication required to initiate payment.');
     }
 
     let mainOrder = await this.mainOrderRepo.getOne({ orderNumber: orderId });
@@ -617,11 +735,55 @@ export class PaymentService {
     }
 
     if (!mainOrder) {
-      return;
+      throw new NotFoundException(`Order #${orderId} not found.`);
+    }
+
+    if (options?.user) {
+      const callerId = (
+        options.user._id ||
+        options.user.id ||
+        options.user.sub ||
+        ''
+      ).toString();
+      const role = (options.user.role || '').toLowerCase();
+      const isAdmin = role === 'admin' || role === 'super_admin' || options.user.isSuperAdmin === true;
+      const orderOwnerId = ((mainOrder as any).customerId || (mainOrder as any).userId || '').toString();
+      if (!isAdmin && (!callerId || !orderOwnerId || callerId !== orderOwnerId)) {
+        throw new ForbiddenException('You are not authorized to initiate payment for this order.');
+      }
+    }
+
+    if (amount !== undefined && (mainOrder as any).totalAmount !== undefined) {
+      const expectedCents = Math.round(Number((mainOrder as any).totalAmount) * 100);
+      const actualCents = Math.round(Number(amount) * 100);
+      if (expectedCents !== actualCents) {
+        throw new BadRequestException(
+          `Payment amount (${amount}) does not match order total (${(mainOrder as any).totalAmount}).`,
+        );
+      }
+    }
+
+    if (options?.currency) {
+      const orderCurrency = ((mainOrder as any).currency || 'EGP').toUpperCase();
+      if (options.currency.toUpperCase() !== orderCurrency) {
+        throw new BadRequestException(
+          `Payment currency (${options.currency}) does not match order currency (${orderCurrency}).`,
+        );
+      }
     }
 
     if (mainOrder.status === MainOrderStatusEnum.PAID) {
       throw new BadRequestException('Order has already been paid and captured.');
+    }
+
+    if (mainOrder.status === MainOrderStatusEnum.CANCELLED) {
+      throw new BadRequestException('Order has been cancelled and cannot be paid.');
+    }
+
+    if (mainOrder.status !== MainOrderStatusEnum.PENDING_PAYMENT) {
+      throw new BadRequestException(
+        `Main Order #${orderId} is in status '${mainOrder.status}' and cannot be paid.`,
+      );
     }
 
     const payment = await this.paymentRepo.getOne({ mainOrderId: mainOrder._id });
@@ -653,6 +815,56 @@ export class PaymentService {
           'A captured transaction discrepancy is currently pending manual financial review for this order. Automatic payment retries are locked.',
         );
       }
+
+      const activeAttempts = await this.paymentAttemptRepo.getAll({
+        orderId: mainOrder._id,
+        status: { $in: [PaymentAttemptStatusEnum.INITIATED, PaymentAttemptStatusEnum.PENDING] },
+      });
+      if (activeAttempts && activeAttempts.length > 0) {
+        const staleCutoff = Date.now() - 15 * 60 * 1000;
+        let hasFreshActive = false;
+        for (const attempt of activeAttempts) {
+          const createdAt = (attempt as any).createdAt;
+          const createdMs = createdAt ? new Date(createdAt).getTime() : Date.now();
+          if (createdMs < staleCutoff && this.paymentAttemptRepo.updateOne) {
+            await this.paymentAttemptRepo.updateOne(
+              {
+                _id: attempt._id,
+                status: { $in: [PaymentAttemptStatusEnum.INITIATED, PaymentAttemptStatusEnum.PENDING] },
+              },
+              { $set: { status: PaymentAttemptStatusEnum.EXPIRED } },
+            );
+          } else {
+            hasFreshActive = true;
+          }
+        }
+        if (hasFreshActive) {
+          throw new BadRequestException(
+            'An active payment session already exists for this order. Session reuse is not permitted.',
+          );
+        }
+      }
+    }
+
+    // Retrieve all associated EntityOrders to assert operational merchant eligibility
+    const entityOrders = await this.entityOrderRepo.getAll({
+      mainOrderId: mainOrder._id,
+    });
+
+    if (!entityOrders || entityOrders.length === 0) {
+      throw new BadRequestException(`No vendor sub-orders found for Order #${orderId}.`);
+    }
+
+    const merchantIds: string[] = [];
+    for (const eo of entityOrders) {
+      if (!eo.sellingEntityId || !Types.ObjectId.isValid(eo.sellingEntityId.toString())) {
+        throw new BadRequestException('متجر البائع غير متاح للشراء');
+      }
+      merchantIds.push(eo.sellingEntityId.toString());
+    }
+
+    if (this.merchantEligibilityService) {
+      await this.merchantEligibilityService.assertEntitiesEligible(merchantIds);
     }
   }
 

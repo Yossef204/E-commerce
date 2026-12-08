@@ -36,7 +36,7 @@ import { PermissionEnum } from '../../common/enums/permissions.enum';
 @ApiBearerAuth('JWT-auth')
 @UseGuards(AuthenticationGuard, RolesGuard, PermissionsGuard)
 @AllowPendingEntity()
-@Controller('verification-documents')
+@Controller(['verification-documents', 'api/verification-documents'])
 export class VerificationDocumentController {
   constructor(
     private readonly verificationDocumentService: VerificationDocumentService,
@@ -95,10 +95,10 @@ export class VerificationDocumentController {
 
   @Get('pending-queue')
   @HttpCode(HttpStatus.OK)
-  @Roles(RolesEnum.ADMIN)
+  @Roles(RolesEnum.ADMIN, RolesEnum.SUPER_ADMIN)
   @Permissions(PermissionEnum.VERIFICATION_DOCUMENT_REVIEW)
   @ApiOperation({
-    summary: 'Get paginated pending verification review queue (Admin only)',
+    summary: 'Get paginated pending verification review queue (Admin & Super Admin)',
   })
   @ApiResponse({
     status: HttpStatus.OK,
@@ -108,9 +108,26 @@ export class VerificationDocumentController {
     return this.verificationDocumentService.getPendingReviewQueue(query);
   }
 
+  @Get('admin/all')
+  @HttpCode(HttpStatus.OK)
+  @Roles(RolesEnum.ADMIN, RolesEnum.SUPER_ADMIN)
+  @Permissions(PermissionEnum.VERIFICATION_DOCUMENT_REVIEW)
+  @ApiOperation({
+    summary: 'Get filterable verification documents for compliance review (Admin & Super Admin)',
+    description:
+      'Filterable by status (PENDING_REVIEW, APPROVED, REJECTED, or ALL), documentType, and ownerType with rich owner and entity projections.',
+  })
+  @ApiResponse({
+    status: HttpStatus.OK,
+    description: 'Filterable verification review queue retrieved successfully',
+  })
+  async getAllAdminQueue(@Query() query: VerificationQueryDto) {
+    return this.verificationDocumentService.getPendingReviewQueue(query);
+  }
+
   @Get(':id/view')
   @HttpCode(HttpStatus.OK)
-  @Roles(RolesEnum.SELLER, RolesEnum.COMPANY_ADMIN, RolesEnum.ADMIN)
+  @Roles(RolesEnum.SELLER, RolesEnum.COMPANY_ADMIN, RolesEnum.ADMIN, RolesEnum.SUPER_ADMIN)
   @Permissions(PermissionEnum.VERIFICATION_DOCUMENT_READ)
   @ApiOperation({
     summary: 'Get short-lived presigned view URL for a verification document',
@@ -127,7 +144,7 @@ export class VerificationDocumentController {
 
   @Patch(':id/review')
   @HttpCode(HttpStatus.OK)
-  @Roles(RolesEnum.ADMIN)
+  @Roles(RolesEnum.ADMIN, RolesEnum.SUPER_ADMIN)
   @Permissions(PermissionEnum.VERIFICATION_DOCUMENT_REVIEW)
   @ApiOperation({
     summary: 'Review and decide on a submitted verification document (Admin only)',

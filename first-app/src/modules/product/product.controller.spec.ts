@@ -104,9 +104,29 @@ describe('ProductController', () => {
       const products = [{ _id: mockProductId, title: 'Item 1' }];
       productService.findAllForAdmin.mockResolvedValue(products);
 
-      const result = await controller.findAll('APPROVED', undefined);
+      const result = await controller.findAll({ approvalStatus: 'APPROVED' });
 
       expect(productService.findAllForAdmin).toHaveBeenCalledWith('APPROVED');
+      expect(result).toEqual(products);
+    });
+
+    it('should call productService.findAllForAdmin with status alias query', async () => {
+      const products = [{ _id: mockProductId, title: 'Item 1' }];
+      productService.findAllForAdmin.mockResolvedValue(products);
+
+      const result = await controller.findAll({ status: 'ACTIVE' });
+
+      expect(productService.findAllForAdmin).toHaveBeenCalledWith('ACTIVE');
+      expect(result).toEqual(products);
+    });
+
+    it('should call productService.findAllForAdmin with no parameters', async () => {
+      const products = [{ _id: mockProductId, title: 'Item 1' }];
+      productService.findAllForAdmin.mockResolvedValue(products);
+
+      const result = await controller.findAll();
+
+      expect(productService.findAllForAdmin).toHaveBeenCalledWith(undefined);
       expect(result).toEqual(products);
     });
   });
@@ -203,7 +223,10 @@ describe('ProductController', () => {
       const response = { success: true };
       productService.reserveStockAtomic.mockResolvedValue(response);
 
-      const result = await controller.reserveStockAtomic('SKU-001', 2);
+      const result = await controller.reserveStockAtomic({
+        sku: 'SKU-001',
+        quantity: 2,
+      });
 
       expect(productService.reserveStockAtomic).toHaveBeenCalledWith('SKU-001', 2);
       expect(result).toEqual(response);
@@ -215,9 +238,9 @@ describe('ProductController', () => {
       const products = [{ _id: mockProductId }];
       productService.findApprovedProducts.mockResolvedValue(products);
 
-      const result = await controller.findApprovedProducts('cat_1');
+      const result = await controller.findApprovedProducts(mockCategoryId);
 
-      expect(productService.findApprovedProducts).toHaveBeenCalledWith('cat_1');
+      expect(productService.findApprovedProducts).toHaveBeenCalledWith(mockCategoryId);
       expect(result).toEqual(products);
     });
   });

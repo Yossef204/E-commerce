@@ -48,12 +48,9 @@ export class VerificationQueryDto {
   documentType?: VerificationDocumentTypeEnum;
 
   @ApiPropertyOptional({
-    enum: VerificationDocumentStatusEnum,
-    description: 'Filter review queue by document status',
-    default: VerificationDocumentStatusEnum.PENDING_REVIEW,
+    description: 'Filter review queue by document status (PENDING_REVIEW, APPROVED, REJECTED, RESUBMISSION_REQUIRED, or ALL)',
+    example: 'PENDING_REVIEW',
   })
   @IsOptional()
-  @IsEnum(VerificationDocumentStatusEnum)
-  status?: VerificationDocumentStatusEnum =
-    VerificationDocumentStatusEnum.PENDING_REVIEW;
+  status?: string;
 }

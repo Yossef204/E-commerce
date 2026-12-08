@@ -93,6 +93,7 @@ describe('PaymentReconciliationService (F-07 Two-Phase Gateway Reconciliation)',
       mockInventoryRepo,
       mockPaymentOutboxService,
       mockPaymobProvider,
+      { get: jest.fn((key: string) => key.includes('Wallet') ? undefined : '77') } as any,
     );
   });
 
@@ -107,6 +108,7 @@ describe('PaymentReconciliationService (F-07 Two-Phase Gateway Reconciliation)',
         providerTransactionId: '11223344',
         amountCents: 15000,
         currency: 'EGP',
+        merchantOrderReference: 'MO-ORD-TIMEOUT-001-att_timeout_test_001',
         status: PaymentAttemptStatusEnum.PENDING,
         providerMetadata: {
           gatewayTimeout: true,
@@ -125,19 +127,23 @@ describe('PaymentReconciliationService (F-07 Two-Phase Gateway Reconciliation)',
         pending: false,
         amount_cents: 15000,
         currency: 'EGP',
-        order: { id: 987654 },
+        integration_id: 77,
+        order: { id: 987654, merchant_order_id: 'MO-ORD-TIMEOUT-001-att_timeout_test_001' },
       });
 
       const mainOrder = {
         _id: mockOrderId,
         orderNumber: 'ORD-TIMEOUT-001',
+        totalAmount: 150,
         status: MainOrderStatusEnum.PENDING_PAYMENT,
       };
       mockMainOrderRepo.getOne.mockResolvedValue(mainOrder);
 
       const payment = {
         _id: mockPaymentId,
+        mainOrderId: mockOrderId,
         status: PaymentStatusEnum.PENDING,
+        currency: 'EGP',
       };
       mockPaymentRepo.getOne.mockResolvedValue(payment);
 
@@ -219,6 +225,8 @@ describe('PaymentReconciliationService (F-07 Two-Phase Gateway Reconciliation)',
         providerTransactionId: '99887766',
         amountCents: 20000,
         currency: 'EGP',
+        providerOrderId: '987655',
+        merchantOrderReference: 'MO-ORD-CANCELLED-002-att_timeout_test_001',
         status: PaymentAttemptStatusEnum.PENDING,
         providerMetadata: { gatewayTimeout: true, reconciliationAttempts: 1 },
       };
@@ -233,19 +241,25 @@ describe('PaymentReconciliationService (F-07 Two-Phase Gateway Reconciliation)',
         is_refunded: false,
         pending: false,
         amount_cents: 20000,
+        currency: 'EGP',
+        integration_id: 77,
+        order: { id: 987655, merchant_order_id: 'MO-ORD-CANCELLED-002-att_timeout_test_001' },
       });
 
       // MainOrder was already CANCELLED!
       const mainOrder = {
         _id: mockOrderId,
         orderNumber: 'ORD-CANCELLED-002',
+        totalAmount: 200,
         status: MainOrderStatusEnum.CANCELLED,
       };
       mockMainOrderRepo.getOne.mockResolvedValue(mainOrder);
 
       const payment = {
         _id: mockPaymentId,
+        mainOrderId: mockOrderId,
         status: PaymentStatusEnum.PENDING,
+        currency: 'EGP',
       };
       mockPaymentRepo.getOne.mockResolvedValue(payment);
 
@@ -400,7 +414,10 @@ describe('PaymentReconciliationService (F-07 Two-Phase Gateway Reconciliation)',
         orderId: mockOrderId,
         paymentId: mockPaymentId,
         providerTransactionId: '77665544',
+        providerOrderId: '987656',
         amountCents: 10000,
+        currency: 'EGP',
+        merchantOrderReference: 'MO-ORD-INV-FAIL-att_timeout_test_001',
         status: PaymentAttemptStatusEnum.PENDING,
         providerMetadata: { gatewayTimeout: true, reconciliationAttempts: 1 },
       };
@@ -409,17 +426,27 @@ describe('PaymentReconciliationService (F-07 Two-Phase Gateway Reconciliation)',
       mockPaymobProvider.getTransaction.mockResolvedValue({
         id: 77665544,
         success: true,
+        pending: false,
+        is_voided: false,
+        is_refunded: false,
+        amount_cents: 10000,
+        currency: 'EGP',
+        integration_id: 77,
+        order: { id: 987656, merchant_order_id: 'MO-ORD-INV-FAIL-att_timeout_test_001' },
       });
 
       mockMainOrderRepo.getOne.mockResolvedValue({
         _id: mockOrderId,
         orderNumber: 'ORD-INV-FAIL',
+        totalAmount: 100,
         status: MainOrderStatusEnum.PENDING_PAYMENT,
       });
 
       mockPaymentRepo.getOne.mockResolvedValue({
         _id: mockPaymentId,
+        mainOrderId: mockOrderId,
         status: PaymentStatusEnum.PENDING,
+        currency: 'EGP',
       });
 
       mockEntityOrderRepo.getAll.mockResolvedValue([

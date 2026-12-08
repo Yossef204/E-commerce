@@ -4,6 +4,8 @@ import { AuthController } from './auth.controller';
 import { UserMongoModule } from '../../shared/modules/user.mongo.module';
 import { SessionMongoModule } from '../../shared/modules/session.mongo.module';
 import { SellingEntityMongoModule } from '../../shared/modules/selling-entity.mongo.module';
+import { VerificationDocumentMongoModule } from '../../shared/modules/verification-document.mongo.module';
+import { FileUploadsModule } from '../../shared/file-uploads/file-uploads.module';
 import { JwtModule } from '@nestjs/jwt';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { MailModule } from '../../shared/mailer/mail.module';
@@ -16,6 +18,8 @@ import { ResetTokenGuard } from './guards/reset-token.guard';
     UserMongoModule,
     SessionMongoModule,
     SellingEntityMongoModule,
+    VerificationDocumentMongoModule,
+    FileUploadsModule,
     PermissionsModule,
     JwtModule.registerAsync({
       global: true, // 1. يجعله متاحاً تلقائياً لكل الحراس (Guards) في كافة الموديولات (بما فيها PermissionsModule)

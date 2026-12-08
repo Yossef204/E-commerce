@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { PaymentMethod } from '../enums/payment-method.enum';
 import {
   IPaymentStrategy,
@@ -13,6 +13,9 @@ export class MockPaymentStrategy implements IPaymentStrategy {
   private readonly logger = new Logger(MockPaymentStrategy.name);
 
   async processPayment(payload: ProcessPaymentDto): Promise<PaymentResult> {
+    if (process.env.NODE_ENV === 'production') {
+      throw new ServiceUnavailableException('Mock payments are unavailable in production.');
+    }
     this.logger.log(
       `[MockStrategy] Processing simulated payment of ${payload.amount} ${payload.currency} for order ${payload.orderId}`,
     );

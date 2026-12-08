@@ -11,6 +11,8 @@ export enum PaymentAttemptStatusEnum {
   EXPIRED = 'EXPIRED',
   ABANDONED = 'ABANDONED',
   CONFLICT = 'CONFLICT',
+  UNKNOWN_OUTCOME = 'UNKNOWN_OUTCOME',
+  RECONCILING = 'RECONCILING',
 }
 
 @Schema({ timestamps: true })

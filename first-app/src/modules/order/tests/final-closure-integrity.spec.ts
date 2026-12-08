@@ -46,6 +46,8 @@ import { VerificationDocumentService } from '../../verification-document/verific
 import { VerificationDocumentRepo } from '../../../models/verification-document/verification-document.repository';
 import { FileUploadsService } from '../../../shared/file-uploads/file-uploads.service';
 import { AuditService } from '../../audit/audit.service';
+import { EntityStatusEnum } from '../../../common/enums/entity-status.enum';
+import { EntityTypeEnum } from '../../../common/enums/entity-type.enum';
 import {
   VerificationDocumentTypeEnum,
   VerificationOwnerTypeEnum,
@@ -783,7 +785,17 @@ describe('Final Production Closure — Order, Payment, Inventory & OTP Integrity
           { provide: VerificationDocumentRepo, useValue: mockRepo },
           { provide: FileUploadsService, useValue: mockFileUploadsService },
           { provide: UserRepo, useValue: {} },
-          { provide: SellingEntityRepo, useValue: {} },
+          {
+            provide: SellingEntityRepo,
+            useValue: {
+              getOne: jest.fn().mockResolvedValue({
+                _id: new Types.ObjectId(),
+                primaryOwnerId: userId,
+                status: EntityStatusEnum.PENDING_APPROVAL,
+                type: EntityTypeEnum.INDEPENDENT_SELLER,
+              }),
+            },
+          },
           { provide: AuditService, useValue: { logAction: jest.fn() } },
           { provide: ConfigService, useValue: { get: jest.fn() } },
           { provide: getConnectionToken(), useValue: mockConnection },

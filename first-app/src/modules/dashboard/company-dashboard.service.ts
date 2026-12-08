@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  Optional,
 } from '@nestjs/common';
 import { Types } from 'mongoose';
 import { EntityOrderRepo } from '../../models/order/entity-order.repository';
@@ -10,12 +11,14 @@ import { InventoryRepo } from '../../models/inventory/inventory.repository';
 import { LedgerRepo } from '../../models/ledger/ledger.repository';
 import { SellingEntityRepo } from '../../models/selling-entity/selling-entity.repository';
 import { PayoutRequestRepo } from '../../models/payout/payout-request.repository';
+import { SellerPayoutService } from '../seller-payout/seller-payout.service';
 import { ProductApprovalStatusEnum } from '../../common/enums/product-approval-status.enum';
 import { EntityOrderStatusEnum } from '../../common/enums/entity-order-status.enum';
 import {
   LedgerMovementTypeEnum,
   LedgerEntryStatusEnum,
 } from '../../models/ledger/ledger-entry.schema';
+import { LedgerEntryTypeEnum } from '../../common/enums/ledger-entry-type.enum';
 import { PaymentMethodEnum } from '../../common/enums/payment-method.enum';
 import { PayoutRequestStatusEnum } from '../../models/payout/payout-request.schema';
 
@@ -32,6 +35,7 @@ export class CompanyDashboardService {
     private readonly ledgerRepo: LedgerRepo,
     private readonly sellingEntityRepo: SellingEntityRepo,
     private readonly payoutRequestRepo: PayoutRequestRepo,
+    @Optional() private readonly sellerPayoutService?: SellerPayoutService,
   ) {}
 
   /**
@@ -90,35 +94,111 @@ export class CompanyDashboardService {
       startDate = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0);
     }
 
-    // Pipeline 1: Sales Summary with period filtering
+    // Pipeline 1: Sales Summary with period filtering and detailed metric definitions
     const [salesAgg] = await this.entityOrderRepo.model.aggregate([
       {
         $match: {
           sellingEntityId,
           createdAt: { $gte: startDate },
-          status: { $ne: EntityOrderStatusEnum.CANCELLED },
         },
       },
       {
         $group: {
           _id: null,
-          totalSales: { $sum: '$subtotal' },
-          ordersCount: { $sum: 1 },
-          avgOrderValue: { $avg: '$subtotal' },
+          pendingSales: {
+            $sum: {
+              $cond: [
+                {
+                  $in: [
+                    '$status',
+                    [
+                      EntityOrderStatusEnum.PENDING,
+                      EntityOrderStatusEnum.PENDING_COD_VERIFICATION,
+                    ],
+                  ],
+                },
+                { $subtract: ['$subtotal', { $ifNull: ['$discountAmount', 0] }] },
+                0,
+              ],
+            },
+          },
+          grossCommittedSales: {
+            $sum: {
+              $cond: [
+                {
+                  $in: [
+                    '$status',
+                    [
+                      EntityOrderStatusEnum.CONFIRMED,
+                      EntityOrderStatusEnum.PROCESSING,
+                      EntityOrderStatusEnum.SHIPPED,
+                      EntityOrderStatusEnum.DELIVERED,
+                    ],
+                  ],
+                },
+                { $subtract: ['$subtotal', { $ifNull: ['$discountAmount', 0] }] },
+                0,
+              ],
+            },
+          },
+          deliveredSales: {
+            $sum: {
+              $cond: [
+                { $eq: ['$status', EntityOrderStatusEnum.DELIVERED] },
+                { $subtract: ['$subtotal', { $ifNull: ['$discountAmount', 0] }] },
+                0,
+              ],
+            },
+          },
+          cancelledSales: {
+            $sum: {
+              $cond: [
+                { $eq: ['$status', EntityOrderStatusEnum.CANCELLED] },
+                { $ifNull: ['$subtotal', 0] },
+                0,
+              ],
+            },
+          },
+          totalSales: {
+            $sum: {
+              $cond: [
+                { $ne: ['$status', EntityOrderStatusEnum.CANCELLED] },
+                { $subtract: ['$subtotal', { $ifNull: ['$discountAmount', 0] }] },
+                0,
+              ],
+            },
+          },
+          ordersCount: {
+            $sum: {
+              $cond: [
+                { $ne: ['$status', EntityOrderStatusEnum.CANCELLED] },
+                1,
+                0,
+              ],
+            },
+          },
         },
       },
     ]);
 
+    const totalSales = Math.round((salesAgg?.totalSales || 0) * 100) / 100;
+    const ordersCount = salesAgg?.ordersCount || 0;
+    const avgOrderValue = ordersCount > 0 ? Math.round((totalSales / ordersCount) * 100) / 100 : 0;
+
     const salesSummary = {
       period,
       startDate,
-      totalSales: Math.round((salesAgg?.totalSales || 0) * 100) / 100,
-      ordersCount: salesAgg?.ordersCount || 0,
-      avgOrderValue: Math.round((salesAgg?.avgOrderValue || 0) * 100) / 100,
+      totalSales,
+      ordersCount,
+      avgOrderValue,
+      pendingSales: Math.round((salesAgg?.pendingSales || 0) * 100) / 100,
+      grossCommittedSales: Math.round((salesAgg?.grossCommittedSales || 0) * 100) / 100,
+      deliveredSales: Math.round((salesAgg?.deliveredSales || 0) * 100) / 100,
+      cancelledSales: Math.round((salesAgg?.cancelledSales || 0) * 100) / 100,
       currency: 'EGP',
     };
 
-    // Pipeline 2: Orders Requiring Action (New, Pending, Processing)
+    // Pipeline 2: Orders Requiring Action (including PENDING_COD_VERIFICATION)
     const [actionOrdersAgg] = await this.entityOrderRepo.model.aggregate([
       {
         $match: {
@@ -126,6 +206,7 @@ export class CompanyDashboardService {
           status: {
             $in: [
               EntityOrderStatusEnum.PENDING,
+              EntityOrderStatusEnum.PENDING_COD_VERIFICATION,
               EntityOrderStatusEnum.CONFIRMED,
               EntityOrderStatusEnum.PROCESSING,
             ],
@@ -137,7 +218,19 @@ export class CompanyDashboardService {
           _id: null,
           pendingCount: {
             $sum: {
-              $cond: [{ $eq: ['$status', EntityOrderStatusEnum.PENDING] }, 1, 0],
+              $cond: [
+                {
+                  $in: [
+                    '$status',
+                    [
+                      EntityOrderStatusEnum.PENDING,
+                      EntityOrderStatusEnum.PENDING_COD_VERIFICATION,
+                    ],
+                  ],
+                },
+                1,
+                0,
+              ],
             },
           },
           confirmedCount: {
@@ -173,35 +266,44 @@ export class CompanyDashboardService {
       requiresAction: pendingProductsCount > 0,
     };
 
-    // Pipeline 4: Low Stock Alerts (Products and Variants at or below threshold <= 5)
+    // Pipeline 4: Low Stock Alerts (Two-step query with deterministic secondary sort on _id)
     const lowStockThreshold = 5;
-    const lowStockItems = await this.inventoryRepo.model.aggregate([
-      {
-        $lookup: {
-          from: 'products',
-          localField: 'productId',
-          foreignField: '_id',
-          as: 'product',
-        },
-      },
-      { $unwind: '$product' },
-      {
-        $match: {
-          'product.sellingEntityId': sellingEntityId,
+    const approvedProducts = await this.productRepo.model
+      .find({
+        sellingEntityId,
+        approvalStatus: ProductApprovalStatusEnum.APPROVED,
+      })
+      .select('_id title')
+      .lean()
+      .exec();
+
+    let lowStockItems: any[] = [];
+    if (approvedProducts && approvedProducts.length > 0) {
+      const productMap = new Map<string, string>();
+      const productIds: Types.ObjectId[] = [];
+      for (const p of approvedProducts as any[]) {
+        productMap.set(p._id.toString(), p.title || '');
+        productIds.push(p._id);
+      }
+
+      const invItems = await this.inventoryRepo.model
+        .find({
+          productId: { $in: productIds },
           availableStock: { $lte: lowStockThreshold },
-        },
-      },
-      {
-        $project: {
-          _id: 1,
-          sku: 1,
-          availableStock: 1,
-          productId: '$product._id',
-          productTitle: '$product.title',
-        },
-      },
-      { $limit: 10 },
-    ]);
+        })
+        .sort({ availableStock: 1, _id: 1 })
+        .limit(10)
+        .lean()
+        .exec();
+
+      lowStockItems = (invItems as any[]).map((inv: any) => ({
+        _id: inv._id,
+        sku: inv.sku,
+        availableStock: inv.availableStock,
+        productId: inv.productId,
+        productTitle: productMap.get(inv.productId?.toString()) || '',
+      }));
+    }
 
     const lowStockAlerts = {
       threshold: lowStockThreshold,
@@ -210,127 +312,153 @@ export class CompanyDashboardService {
       hasAlert: lowStockItems.length > 0,
     };
 
-    // Pipeline 5: Financial Balances (Live Ledger Aggregation: Held Escrow, Available Payout, COD Dues)
-    const [ledgerAgg] = await this.ledgerRepo.model.aggregate([
-      { $match: { sellingEntityId } },
-      {
-        $group: {
-          _id: null,
-          availableOrderCredit: {
-            $sum: {
-              $cond: [
-                {
-                  $and: [
-                    { $eq: ['$entryType', LedgerMovementTypeEnum.ORDER_CREDIT] },
-                    { $eq: ['$status', LedgerEntryStatusEnum.AVAILABLE] },
-                  ],
-                },
-                { $abs: '$amount' },
-                0,
-              ],
+    // Pipeline 5: Financial Balances (Canonical Wallet Integration with Fallback)
+    let availablePayoutBalance = 0;
+    let heldEscrowBalance = 0;
+    let codDebt = 0;
+
+    if (this.sellerPayoutService && typeof this.sellerPayoutService.getWalletBalance === 'function') {
+      const wallet = await this.sellerPayoutService.getWalletBalance(sellingEntityId);
+      availablePayoutBalance = wallet.availableBalance;
+      heldEscrowBalance = wallet.pendingBalance;
+      codDebt = (wallet as any).codDues ?? wallet.platformDues ?? 0;
+    } else {
+      // Fallback: Corrected canonical signed aggregation with SETTLED status filtering
+      const [ledgerAgg] = await this.ledgerRepo.model.aggregate([
+        { $match: { sellingEntityId } },
+        {
+          $group: {
+            _id: null,
+            availableOrderCredit: {
+              $sum: {
+                $cond: [
+                  {
+                    $and: [
+                      { $eq: ['$entryType', LedgerMovementTypeEnum.ORDER_CREDIT] },
+                      { $eq: ['$status', LedgerEntryStatusEnum.AVAILABLE] },
+                    ],
+                  },
+                  { $abs: '$amount' },
+                  0,
+                ],
+              },
             },
-          },
-          heldEscrowBalance: {
-            $sum: {
-              $cond: [
-                {
-                  $and: [
-                    { $eq: ['$entryType', LedgerMovementTypeEnum.ORDER_CREDIT] },
-                    { $eq: ['$status', LedgerEntryStatusEnum.HELD_ESCROW] },
-                  ],
-                },
-                { $abs: '$amount' },
-                0,
-              ],
+            heldEscrowBalance: {
+              $sum: {
+                $cond: [
+                  {
+                    $and: [
+                      { $eq: ['$entryType', LedgerMovementTypeEnum.ORDER_CREDIT] },
+                      { $eq: ['$status', LedgerEntryStatusEnum.HELD_ESCROW] },
+                    ],
+                  },
+                  { $abs: '$amount' },
+                  0,
+                ],
+              },
             },
-          },
-          refundDebit: {
-            $sum: {
-              $cond: [
-                { $eq: ['$entryType', LedgerMovementTypeEnum.REFUND_DEBIT] },
-                { $abs: '$amount' },
-                0,
-              ],
+            refundDebit: {
+              $sum: {
+                $cond: [
+                  {
+                    $and: [
+                      { $eq: ['$entryType', LedgerMovementTypeEnum.REFUND_DEBIT] },
+                      { $eq: ['$status', LedgerEntryStatusEnum.SETTLED] },
+                    ],
+                  },
+                  { $abs: '$amount' },
+                  0,
+                ],
+              },
             },
-          },
-          payoutDebit: {
-            $sum: {
-              $cond: [
-                {
-                  $and: [
-                    { $eq: ['$entryType', LedgerMovementTypeEnum.PAYOUT_DEBIT] },
-                    {
-                      $in: [
-                        '$status',
-                        [LedgerEntryStatusEnum.SETTLED, LedgerEntryStatusEnum.AVAILABLE],
-                      ],
-                    },
-                  ],
-                },
-                { $abs: '$amount' },
-                0,
-              ],
+            payoutDebit: {
+              $sum: {
+                $cond: [
+                  {
+                    $and: [
+                      { $eq: ['$entryType', LedgerMovementTypeEnum.PAYOUT_DEBIT] },
+                      {
+                        $in: [
+                          '$status',
+                          [LedgerEntryStatusEnum.SETTLED, LedgerEntryStatusEnum.AVAILABLE],
+                        ],
+                      },
+                    ],
+                  },
+                  { $abs: '$amount' },
+                  0,
+                ],
+              },
             },
-          },
-          codDues: {
-            $sum: {
-              $cond: [
-                {
-                  $and: [
-                    { $eq: ['$entryType', LedgerMovementTypeEnum.PLATFORM_FEE_DEBIT] },
-                    {
-                      $or: [
-                        { $eq: ['$paymentMethod', PaymentMethodEnum.COD] },
-                        { $regexMatch: { input: { $ifNull: ['$reference', ''] }, regex: /^COD/i } },
-                        { $regexMatch: { input: { $ifNull: ['$description', ''] }, regex: /COD|دفع عند الاستلام|كاش/i } },
-                      ],
-                    },
-                  ],
-                },
-                { $abs: '$amount' },
-                0,
-              ],
+            codDues: {
+              $sum: {
+                $cond: [
+                  {
+                    $and: [
+                      { $eq: ['$entryType', LedgerMovementTypeEnum.PLATFORM_FEE_DEBIT] },
+                      { $eq: ['$status', LedgerEntryStatusEnum.SETTLED] },
+                      {
+                        $or: [
+                          { $eq: ['$paymentMethod', PaymentMethodEnum.COD] },
+                          { $regexMatch: { input: { $ifNull: ['$reference', ''] }, regex: /^COD/i } },
+                          { $regexMatch: { input: { $ifNull: ['$description', ''] }, regex: /COD|دفع عند الاستلام|كاش/i } },
+                        ],
+                      },
+                    ],
+                  },
+                  {
+                    $cond: [
+                      {
+                        $or: [
+                          { $eq: ['$type', LedgerEntryTypeEnum.CREDIT] },
+                          { $gt: ['$amount', 0] },
+                        ],
+                      },
+                      { $multiply: [{ $abs: '$amount' }, -1] }, // Reversal credit REDUCES platform debt
+                      { $abs: '$amount' },                      // Fee debit INCREASES platform debt
+                    ],
+                  },
+                  0,
+                ],
+              },
             },
           },
         },
-      },
-    ]);
+      ]);
 
-    const availableOrderCredit = ledgerAgg?.availableOrderCredit || 0;
-    const heldEscrowBalance = ledgerAgg?.heldEscrowBalance || 0;
-    const refundDebit = ledgerAgg?.refundDebit || 0;
-    const payoutDebit = ledgerAgg?.payoutDebit || 0;
-    const codDues = ledgerAgg?.codDues || 0;
+      const availableOrderCredit = ledgerAgg?.availableOrderCredit || 0;
+      heldEscrowBalance = ledgerAgg?.heldEscrowBalance || 0;
+      const refundDebit = ledgerAgg?.refundDebit || 0;
+      const payoutDebit = ledgerAgg?.payoutDebit || 0;
+      const rawCodDues = ledgerAgg?.codDues || 0;
 
-    // Check pending payout requests
-    const pendingRequests = await this.payoutRequestRepo.getAll({
-      sellingEntityId,
-      status: {
-        $in: [PayoutRequestStatusEnum.PENDING, PayoutRequestStatusEnum.PROCESSING],
-      },
-    });
-    const pendingRequestsSum = pendingRequests.reduce(
-      (sum, r) => sum + (r.amount || 0),
-      0,
-    );
+      const pendingRequests = await this.payoutRequestRepo.getAll({
+        sellingEntityId,
+        status: {
+          $in: [PayoutRequestStatusEnum.PENDING, PayoutRequestStatusEnum.PROCESSING],
+        },
+      });
+      const pendingRequestsSum = pendingRequests.reduce(
+        (sum, r) => sum + (r.amount || 0),
+        0,
+      );
 
-    // Live settlement: Available = Available Credits - Refund Debits - Payout Debits - COD Dues - Pending Requests
-    const netCredit = availableOrderCredit - refundDebit - payoutDebit - pendingRequestsSum;
-    let availableBalance = 0;
-    let codDebt = 0;
-
-    if (netCredit >= codDues) {
-      availableBalance = netCredit - codDues;
-      codDebt = 0;
-    } else {
-      availableBalance = 0;
-      codDebt = codDues - Math.max(0, netCredit);
+      const netCredit = availableOrderCredit - refundDebit - payoutDebit - pendingRequestsSum;
+      if (netCredit >= rawCodDues) {
+        availablePayoutBalance = netCredit - rawCodDues;
+        codDebt = 0;
+      } else {
+        availablePayoutBalance = 0;
+        codDebt = rawCodDues - Math.max(0, netCredit);
+      }
     }
 
     const financialBalances = {
       heldEscrowBalance: Math.max(0, Math.round(heldEscrowBalance * 100) / 100),
-      availablePayoutBalance: Math.max(0, Math.round(availableBalance * 100) / 100),
+      availablePayoutBalance: Math.max(0, Math.round(availablePayoutBalance * 100) / 100),
+      availableBalance: Math.max(0, Math.round(availablePayoutBalance * 100) / 100), // Exact alias
       codDebt: Math.round(codDebt * 100) / 100,
+      settledCodDues: Math.round(codDebt * 100) / 100,
       currency: 'EGP',
     };
 

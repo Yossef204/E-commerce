@@ -9,6 +9,7 @@ import {
   Req,
   HttpStatus,
   UseGuards,
+  Logger,
 } from '@nestjs/common';
 import { Request } from 'express';
 import { AuthService } from './auth.service';
@@ -29,8 +30,10 @@ import { ParseObjectIdPipe } from '../../common/pipes/parse-object-id.pipe';
 
 @ApiTags('Authentication')
 @UsePipes(new ValidationPipe({ whitelist: true, transform: true }))
-@Controller('auth')
+@Controller(['auth', 'api/auth'])
 export class AuthController {
+  private readonly logger = new Logger(AuthController.name);
+
   constructor(private readonly authService: AuthService) {}
 
   @isPublic()
@@ -41,11 +44,25 @@ export class AuthController {
   @ApiOperation({ summary: 'Register a new merchant (Seller / Company Admin)' })
   @ApiResponse({ status: HttpStatus.CREATED, description: 'Merchant registration initiated' })
   async registerSeller(@Body() registerSellerAuthDto: RegisterSellerAuthDto) {
-    const result = await this.authService.registerSeller(registerSellerAuthDto);
-    return {
-      success: true,
-      ...result,
-    };
+    this.logger.debug(
+      `[REGISTER_SELLER_CONTROLLER] Incoming request: role=${registerSellerAuthDto.role}, email=${registerSellerAuthDto.email}, storeName=${registerSellerAuthDto.storeName}, userName=${registerSellerAuthDto.userName}, phone=${registerSellerAuthDto.phoneNumber}`,
+    );
+    try {
+      const result = await this.authService.registerSeller(registerSellerAuthDto);
+      this.logger.debug(
+        `[REGISTER_SELLER_CONTROLLER] Successfully registered seller: email=${registerSellerAuthDto.email}, entityId=${result?.sellingEntity?.id}`,
+      );
+      return {
+        success: true,
+        ...result,
+      };
+    } catch (err: any) {
+      this.logger.error(
+        `[REGISTER_SELLER_CONTROLLER] Error during registration for email=${registerSellerAuthDto.email}: ${err.message} (code: ${err.code || 'N/A'})`,
+        err.stack,
+      );
+      throw err;
+    }
   }
 
   @isPublic()

@@ -18,11 +18,12 @@ export class PermissionRepo extends AbstractRepo<IPermission> {
   async upsertUserPermissions(
     userId: string,
     permissions: string[],
+    options?: any,
   ): Promise<IPermission | null> {
     return this.updateOne(
       { userId: new Types.ObjectId(userId) },
       { $set: { permissions } },
-      { upsert: true },
+      { upsert: true, ...options },
     );
   }
 }

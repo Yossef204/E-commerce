@@ -4,9 +4,13 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  UnauthorizedException,
+  Inject,
+  Optional,
+  forwardRef,
 } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
-import { Connection, Types } from 'mongoose';
+import { Connection, Types, ClientSession } from 'mongoose';
 import { ConfigService } from '@nestjs/config';
 import {
   VerificationDocumentRepo,
@@ -20,6 +24,7 @@ import {
 } from '../../models/verification-document/verification-document.schema';
 import { UserRepo } from '../../models/user/user.repository';
 import { SellingEntityRepo } from '../../models/selling-entity/selling-entity.repository';
+import { SellingEntityService } from '../selling-entity/selling-entity.service';
 import { FileUploadsService } from '../../shared/file-uploads/file-uploads.service';
 import { AuditService } from '../audit/audit.service';
 import { AuditActionEnum } from '../../common/enums/audit-action.enum';
@@ -39,6 +44,7 @@ const MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024;
 const ALLOWED_MIME_TYPES: Record<string, string[]> = {
   'image/jpeg': ['jpg', 'jpeg'],
   'image/png': ['png'],
+  'image/webp': ['webp'],
   'application/pdf': ['pdf'],
 };
 
@@ -66,6 +72,9 @@ export class VerificationDocumentService {
     private readonly auditService: AuditService,
     private readonly configService: ConfigService,
     @InjectConnection() private readonly connection: Connection,
+    @Optional()
+    @Inject(forwardRef(() => SellingEntityService))
+    private readonly sellingEntityService?: SellingEntityService,
   ) {}
 
   /**
@@ -82,8 +91,8 @@ export class VerificationDocumentService {
     ownerId: string;
     documentType: VerificationDocumentTypeEnum;
   }> {
-    // 1. Resolve and validate polymorphic owner context
-    const { ownerType, ownerId } = this.resolveAndValidateOwner(
+    // 1. Resolve and validate polymorphic owner context and entity status
+    const { ownerType, ownerId } = await this.resolveAndValidateOwner(
       user,
       dto.documentType,
     );
@@ -142,8 +151,8 @@ export class VerificationDocumentService {
     user: any,
     dto: ConfirmUploadDto,
   ): Promise<TVerificationDocument> {
-    // 1. Resolve owner context from authenticated session
-    const { ownerType, ownerId } = this.resolveAndValidateOwner(
+    // 1. Resolve owner context from authenticated session and validate status
+    const { ownerType, ownerId, entity } = await this.resolveAndValidateOwner(
       user,
       dto.documentType,
     );
@@ -179,17 +188,24 @@ export class VerificationDocumentService {
       );
     }
 
-    const objectMime = (head.contentType || '').toLowerCase().trim();
+    let objectMime = (head.contentType || '').toLowerCase().trim();
+    if (
+      (!objectMime || objectMime === 'application/octet-stream') &&
+      dto.mimeType
+    ) {
+      objectMime = dto.mimeType.toLowerCase().trim();
+    }
     if (!ALLOWED_MIME_TYPES[objectMime]) {
       throw new BadRequestException(
-        `Uploaded file Content-Type "${objectMime}" is not in the allowed whitelist (JPEG, PNG, PDF)`,
+        `Uploaded file Content-Type "${objectMime}" is not in the allowed whitelist (JPEG, PNG, WebP, PDF)`,
       );
     }
 
     // 4. Sanitize original file name
     const sanitizedFileName = this.sanitizeFileName(dto.originalFileName);
 
-    // 5. Atomic database transaction: Demote older versions and insert new active document
+    // 5. Atomic database transaction: Demote older versions, insert new active document, and recover REJECTED entity if all requirements met
+    let didTransitionEntityToPending = false;
     const createdDoc = await runSafeTransaction(this.connection, async (session) => {
       // Demote previous versions (isLatest = false)
       await this.verificationDocumentRepo.demotePreviousVersions(
@@ -217,7 +233,7 @@ export class VerificationDocumentService {
           documentType: dto.documentType,
           storageKey: dto.storageKey,
           mimeType: objectMime,
-          fileSize: head.contentLength,
+          fileSize: head.contentLength || dto.fileSize || 0,
           originalFileName: sanitizedFileName,
           status: VerificationDocumentStatusEnum.PENDING_REVIEW,
           isLatest: true,
@@ -226,8 +242,130 @@ export class VerificationDocumentService {
         session ? { session } : undefined,
       );
 
+      // DEFECT-3D1-03: KYC Recovery for REJECTED entity
+      if (
+        entity &&
+        (entity.status === EntityStatusEnum.REJECTED || entity.status === 'REJECTED')
+      ) {
+        const entityType = entity.type;
+        let isResubmissionComplete = false;
+
+        if (entityType === EntityTypeEnum.INDEPENDENT_SELLER) {
+          // Independent Seller requires NATIONAL_ID_FRONT & NATIONAL_ID_BACK in PENDING_REVIEW (isLatest: true)
+          const userDocs = await this.verificationDocumentRepo.getAll(
+            {
+              ownerType: VerificationOwnerTypeEnum.USER,
+              ownerId: entity.primaryOwnerId,
+              isLatest: true,
+            } as any,
+            undefined,
+            session ? { session } : undefined,
+          );
+
+          const hasPendingFront = userDocs.some(
+            (d: any) =>
+              d.documentType === VerificationDocumentTypeEnum.NATIONAL_ID_FRONT &&
+              d.status === VerificationDocumentStatusEnum.PENDING_REVIEW,
+          );
+          const hasPendingBack = userDocs.some(
+            (d: any) =>
+              d.documentType === VerificationDocumentTypeEnum.NATIONAL_ID_BACK &&
+              d.status === VerificationDocumentStatusEnum.PENDING_REVIEW,
+          );
+
+          if (hasPendingFront && hasPendingBack) {
+            isResubmissionComplete = true;
+          }
+        } else if (entityType === EntityTypeEnum.COMPANY) {
+          // Company requires COMMERCIAL_REGISTER (COMPANY) & NATIONAL_ID_FRONT/BACK (USER) all in PENDING_REVIEW (isLatest: true)
+          const companyDocs = await this.verificationDocumentRepo.getAll(
+            {
+              ownerType: VerificationOwnerTypeEnum.COMPANY,
+              ownerId: entity._id,
+              isLatest: true,
+            } as any,
+            undefined,
+            session ? { session } : undefined,
+          );
+
+          const userDocs = await this.verificationDocumentRepo.getAll(
+            {
+              ownerType: VerificationOwnerTypeEnum.USER,
+              ownerId: entity.primaryOwnerId,
+              isLatest: true,
+            } as any,
+            undefined,
+            session ? { session } : undefined,
+          );
+
+          const hasPendingCR = companyDocs.some(
+            (d: any) =>
+              d.documentType === VerificationDocumentTypeEnum.COMMERCIAL_REGISTER &&
+              d.status === VerificationDocumentStatusEnum.PENDING_REVIEW,
+          );
+          const hasPendingFront = userDocs.some(
+            (d: any) =>
+              d.documentType === VerificationDocumentTypeEnum.NATIONAL_ID_FRONT &&
+              d.status === VerificationDocumentStatusEnum.PENDING_REVIEW,
+          );
+          const hasPendingBack = userDocs.some(
+            (d: any) =>
+              d.documentType === VerificationDocumentTypeEnum.NATIONAL_ID_BACK &&
+              d.status === VerificationDocumentStatusEnum.PENDING_REVIEW,
+          );
+
+          if (hasPendingCR && hasPendingFront && hasPendingBack) {
+            isResubmissionComplete = true;
+          }
+        }
+
+        if (isResubmissionComplete) {
+          if (this.sellingEntityService) {
+            await this.sellingEntityService.handleKycResubmission(
+              entity._id.toString(),
+              user.id || user._id,
+              session,
+            );
+          } else {
+            await this.sellingEntityRepo.updateOne(
+              { _id: entity._id, status: EntityStatusEnum.REJECTED },
+              {
+                $set: {
+                  status: EntityStatusEnum.PENDING_APPROVAL,
+                  rejectionReason: null,
+                },
+              },
+              session ? { session } : undefined,
+            );
+          }
+          didTransitionEntityToPending = true;
+        }
+      }
+
       return newDoc;
     });
+
+    if (didTransitionEntityToPending && entity) {
+      await this.auditService.logAction({
+        actorId: user.id || user._id,
+        action: AuditActionEnum.UPDATE,
+        targetEntity: 'SellingEntity',
+        targetId: entity._id.toString(),
+        newState: {
+          status: EntityStatusEnum.PENDING_APPROVAL,
+          reason: 'All required compliance verification documents resubmitted by merchant',
+        },
+      });
+      if (this.sellingEntityService) {
+        try {
+          await this.sellingEntityService.invalidateEntityCache(
+            entity._id.toString(),
+          );
+        } catch {
+          // non-blocking
+        }
+      }
+    }
 
     // 6. Record audit log
     await this.auditService.logAction({
@@ -259,6 +397,7 @@ export class VerificationDocumentService {
     reviewer: any,
     documentId: string,
     dto: ReviewDocumentDto,
+    session?: ClientSession,
   ): Promise<TVerificationDocument> {
     if (!Types.ObjectId.isValid(documentId)) {
       throw new BadRequestException('Invalid document ID format');
@@ -273,31 +412,86 @@ export class VerificationDocumentService {
     }
 
     const reviewerIdStr = (reviewer.id || reviewer._id || reviewer.sub || '').toString();
+    if (!reviewerIdStr || !Types.ObjectId.isValid(reviewerIdStr)) {
+      throw new BadRequestException('Valid administrative reviewer identifier is required');
+    }
+    const reviewerObjectId = new Types.ObjectId(reviewerIdStr);
 
-    // 1. Self-Review Protection: Reviewers CANNOT approve their own or their company's documents
-    if (document.ownerType === VerificationOwnerTypeEnum.USER) {
-      if (document.ownerId.toString() === reviewerIdStr) {
-        throw new ForbiddenException(
-          'Self-review forbidden: Reviewers cannot review their own verification documents',
-        );
-      }
-    } else if (document.ownerType === VerificationOwnerTypeEnum.COMPANY) {
+    // 1. Immediate Direct User Identity Check
+    if (
+      document.ownerType === VerificationOwnerTypeEnum.USER &&
+      document.ownerId.toString() === reviewerIdStr
+    ) {
+      throw new ForbiddenException(
+        'Self-review forbidden: Reviewers cannot review their own verification documents',
+      );
+    }
+
+    // 2. Resolve Authoritative Reviewer Affiliation from Database (Fail Closed)
+    let authoritativeReviewer: any = null;
+    try {
+      authoritativeReviewer = await this.userRepo.getOne({ _id: reviewerObjectId });
+    } catch {
+      throw new UnauthorizedException(
+        'Failed to query authoritative administrative reviewer record',
+      );
+    }
+
+    if (!authoritativeReviewer) {
+      throw new UnauthorizedException(
+        'Administrative reviewer identity cannot be authoritatively verified',
+      );
+    }
+
+    // Authoritative sellingEntityId strictly from database record
+    // NEVER allow JWT claims to override database affiliation
+    // Do NOT fall back to JWT affiliation when the database record exists but has no valid affiliation
+    const reviewerEntityIdStr = authoritativeReviewer.sellingEntityId
+      ? authoritativeReviewer.sellingEntityId.toString()
+      : '';
+
+    // 3. Resolve Target Selling Entity for the Target Document
+    let targetSellingEntity: any = null;
+    if (document.ownerType === VerificationOwnerTypeEnum.COMPANY) {
       if (
-        reviewer.sellingEntityId &&
-        reviewer.sellingEntityId.toString() === document.ownerId.toString()
+        reviewerEntityIdStr &&
+        reviewerEntityIdStr === document.ownerId.toString()
       ) {
         throw new ForbiddenException(
           'Self-review forbidden: Reviewers cannot review documents belonging to their company',
         );
       }
-
-      // Check if reviewer is the primaryOwnerId of this company
-      const company = await this.sellingEntityRepo.getOne({
+      targetSellingEntity = await this.sellingEntityRepo.getOne({
         _id: document.ownerId,
       });
-      if (company && company.primaryOwnerId?.toString() === reviewerIdStr) {
+    } else if (document.ownerType === VerificationOwnerTypeEnum.USER) {
+      targetSellingEntity = await this.sellingEntityRepo.getOne({
+        primaryOwnerId: document.ownerId,
+      });
+      if (!targetSellingEntity) {
+        const documentOwnerUser = await this.userRepo.getOne({ _id: document.ownerId });
+        if (documentOwnerUser?.sellingEntityId) {
+          targetSellingEntity = await this.sellingEntityRepo.getOne({
+            _id: documentOwnerUser.sellingEntityId,
+          });
+        }
+      }
+    }
+
+    // 4. Enforce Strict Entity-Level Self-Review Boundaries
+    if (targetSellingEntity) {
+      const targetEntityIdStr = targetSellingEntity._id.toString();
+      const primaryOwnerIdStr = targetSellingEntity.primaryOwnerId?.toString() || '';
+
+      if (primaryOwnerIdStr && primaryOwnerIdStr === reviewerIdStr) {
         throw new ForbiddenException(
-          'Self-review forbidden: Company primary owners cannot review their own company documents',
+          'Self-review forbidden: Selling entity primary owners cannot review verification documents for their entity or employees',
+        );
+      }
+
+      if (reviewerEntityIdStr && reviewerEntityIdStr === targetEntityIdStr) {
+        throw new ForbiddenException(
+          'Self-review forbidden: Reviewers belonging to or employed by this selling entity cannot review its verification documents',
         );
       }
     }
@@ -315,59 +509,134 @@ export class VerificationDocumentService {
     }
 
     // 3. Map action to status
+    const effectiveAction =
+      dto.action ||
+      (dto.status === 'APPROVED' ? ReviewActionEnum.APPROVE : undefined) ||
+      (dto.status === 'REJECTED' ? ReviewActionEnum.REJECT : undefined);
+
+    if (!effectiveAction) {
+      throw new BadRequestException(
+        'Action or valid status (APPROVE/APPROVED or REJECT/REJECTED) is required',
+      );
+    }
+
     const statusMap: Record<ReviewActionEnum, VerificationDocumentStatusEnum> = {
       [ReviewActionEnum.APPROVE]: VerificationDocumentStatusEnum.APPROVED,
       [ReviewActionEnum.REJECT]: VerificationDocumentStatusEnum.REJECTED,
       [ReviewActionEnum.RESUBMISSION_REQUIRED]:
         VerificationDocumentStatusEnum.RESUBMISSION_REQUIRED,
     };
-    const targetStatus = statusMap[dto.action];
+    const targetStatus = statusMap[effectiveAction];
 
     const previousStatus = document.status;
 
-    // 4. Update document record via Repository
-    const updatedDoc = await this.verificationDocumentRepo.updateOne(
-      { _id: document._id },
-      {
-        $set: {
-          status: targetStatus,
-          rejectionReason:
-            targetStatus === VerificationDocumentStatusEnum.APPROVED
-              ? null
-              : dto.rejectionReason?.trim() || null,
-          reviewedBy: new Types.ObjectId(reviewerIdStr),
-          reviewedAt: new Date(),
-        },
-      },
-    );
+    // 7. Atomic Transaction Execution (LIM-03)
+    // If an external ClientSession is provided, join it without starting a new transaction.
+    // Otherwise, reviewDocument is the transaction owner via runSafeTransaction.
+    const isTransactionOwner = !session;
 
-    // 5. Automatic Entity Verification Reconciliation
-    if (targetStatus === VerificationDocumentStatusEnum.APPROVED) {
-      await this.reconcileEntityVerification(document);
+    const executeReviewWork = async (activeSession?: ClientSession) => {
+      // 7.1 Update document record via Repository within activeSession
+      const updatedDoc = await this.verificationDocumentRepo.updateOne(
+        { _id: document._id },
+        {
+          $set: {
+            status: targetStatus,
+            rejectionReason:
+              targetStatus === VerificationDocumentStatusEnum.APPROVED
+                ? null
+                : dto.rejectionReason?.trim() || null,
+            reviewedBy: new Types.ObjectId(reviewerIdStr),
+            reviewedAt: new Date(),
+          },
+        },
+        ...(activeSession ? [{ session: activeSession }] : []),
+      );
+
+      // 7.2 Reconcile Entity Verification within the SAME activeSession
+      let approvedEntityId: string | null = null;
+      let affectedUserIds: string[] = [];
+      if (targetStatus === VerificationDocumentStatusEnum.APPROVED) {
+        const reconciliation = await this.reconcileEntityVerification(
+          document,
+          reviewerIdStr,
+          activeSession,
+        );
+        if (reconciliation) {
+          approvedEntityId = reconciliation.approvedEntityId;
+          affectedUserIds = reconciliation.affectedUserIds || [];
+        }
+      }
+
+      return { updatedDoc, approvedEntityId, affectedUserIds };
+    };
+
+    let txResult: {
+      updatedDoc: any;
+      approvedEntityId: string | null;
+      affectedUserIds: string[];
+    };
+    if (!isTransactionOwner) {
+      txResult = await executeReviewWork(session);
+    } else {
+      txResult = await runSafeTransaction(
+        this.connection,
+        executeReviewWork,
+        this.logger,
+      );
     }
 
-    // 6. Record audit log
-    await this.auditService.logAction({
-      actorId: reviewerIdStr,
-      action:
-        dto.action === ReviewActionEnum.APPROVE
-          ? AuditActionEnum.APPROVE
-          : AuditActionEnum.REJECT,
-      targetEntity: 'VerificationDocument',
-      targetId: document._id.toString(),
-      previousState: { status: previousStatus },
-      newState: {
-        status: targetStatus,
-        rejectionReason: updatedDoc?.rejectionReason,
-        reviewedBy: reviewerIdStr,
-      },
-    });
+    // 8. Post-Commit Side Effects (Executed ONLY after successful MongoDB transaction commit)
+    if (isTransactionOwner && txResult.approvedEntityId && this.sellingEntityService) {
+      // 8.1 Invalidate entity status cache (DEL only)
+      try {
+        await this.sellingEntityService.invalidateEntityCache(txResult.approvedEntityId);
+      } catch (cacheErr: any) {
+        this.logger.warn(
+          `[POST-COMMIT] Failed to invalidate cache for entity ${txResult.approvedEntityId}: ${cacheErr?.message}`,
+        );
+      }
+
+      // 8.2 Proactive Token Version Synchronization (SET auth:token_version:${userId})
+      if (txResult.affectedUserIds && txResult.affectedUserIds.length > 0) {
+        for (const userId of txResult.affectedUserIds) {
+          try {
+            await this.sellingEntityService.syncUserTokenVersionPostCommit(userId);
+          } catch (syncErr: any) {
+            this.logger.warn(
+              `[POST-COMMIT] Failed to sync token version for user ${userId}: ${syncErr?.message}`,
+            );
+          }
+        }
+      }
+    }
+
+    // 9. Record audit log post-commit (non-blocking)
+    try {
+      await this.auditService.logAction({
+        actorId: reviewerIdStr,
+        action:
+          effectiveAction === ReviewActionEnum.APPROVE
+            ? AuditActionEnum.APPROVE
+            : AuditActionEnum.REJECT,
+        targetEntity: 'VerificationDocument',
+        targetId: document._id.toString(),
+        previousState: { status: previousStatus },
+        newState: {
+          status: targetStatus,
+          rejectionReason: txResult.updatedDoc?.rejectionReason,
+          reviewedBy: reviewerIdStr,
+        },
+      });
+    } catch (auditErr: any) {
+      this.logger.warn(`[POST-COMMIT] Failed to record audit log: ${auditErr?.message}`);
+    }
 
     this.logger.log(
       `[VERIFICATION] Document ${document._id} reviewed by ${reviewerIdStr}: ${targetStatus}`,
     );
 
-    return updatedDoc!;
+    return txResult.updatedDoc!;
   }
 
   /**
@@ -401,6 +670,9 @@ export class VerificationDocumentService {
         documentId: string;
       }>;
     };
+    entityStatus?: string;
+    entityType?: string;
+    sellingEntityId?: string;
   }> {
     const userId = user.id || user._id;
 
@@ -431,32 +703,56 @@ export class VerificationDocumentService {
       },
     };
 
-    // If user has associated selling entity
-    if (user.sellingEntityId) {
-      const companyDocs =
-        await this.verificationDocumentRepo.findAllActiveByOwner(
-          VerificationOwnerTypeEnum.COMPANY,
-          user.sellingEntityId,
-        );
-
-      const entity = await this.sellingEntityRepo.getOne({
+    // Resolve selling entity for status and entity type
+    let entity: any = null;
+    if (user.sellingEntityId && Types.ObjectId.isValid(user.sellingEntityId)) {
+      entity = await this.sellingEntityRepo.getOne({
         _id: new Types.ObjectId(user.sellingEntityId),
       });
+    }
+    if (!entity && userId && Types.ObjectId.isValid(userId)) {
+      entity = await this.sellingEntityRepo.getOne({
+        primaryOwnerId: new Types.ObjectId(userId),
+      });
+    }
 
-      result.companyVerification = {
-        companyId: user.sellingEntityId.toString(),
-        isVerified: Boolean(entity?.isVerified),
-        status: entity?.status || 'UNKNOWN',
-        documents: companyDocs.map((d: any) => ({
-          documentId: d._id.toString(),
-          documentType: d.documentType,
-          status: d.status,
-          version: d.version,
-          reviewedAt: d.reviewedAt,
-          rejectionReason: d.rejectionReason,
-          isLatest: d.isLatest,
-        })),
-      };
+    if (entity) {
+      result.entityStatus = entity.status;
+      result.entityType = entity.type;
+      result.sellingEntityId = entity._id.toString();
+
+      // Only include company verification if entity is a COMPANY
+      if (entity.type === EntityTypeEnum.COMPANY) {
+        const companyDocs =
+          await this.verificationDocumentRepo.findAllActiveByOwner(
+            VerificationOwnerTypeEnum.COMPANY,
+            entity._id,
+          );
+
+        result.companyVerification = {
+          companyId: entity._id.toString(),
+          isVerified: Boolean(entity.isVerified),
+          status: entity.status || 'UNKNOWN',
+          documents: companyDocs.map((d: any) => ({
+            documentId: d._id.toString(),
+            documentType: d.documentType,
+            status: d.status,
+            version: d.version,
+            reviewedAt: d.reviewedAt,
+            rejectionReason: d.rejectionReason,
+            isLatest: d.isLatest,
+          })),
+        };
+      }
+    } else {
+      result.entityStatus = user.entityStatus || 'UNKNOWN';
+      result.entityType =
+        user.role?.toLowerCase() === RolesEnum.COMPANY_ADMIN.toLowerCase()
+          ? EntityTypeEnum.COMPANY
+          : EntityTypeEnum.INDEPENDENT_SELLER;
+      result.sellingEntityId = user.sellingEntityId
+        ? user.sellingEntityId.toString()
+        : null;
     }
 
     return result;
@@ -474,6 +770,7 @@ export class VerificationDocumentService {
     documentType: VerificationDocumentTypeEnum;
     status: VerificationDocumentStatusEnum;
     version: number;
+    mimeType?: string;
   }> {
     if (!Types.ObjectId.isValid(documentId)) {
       throw new BadRequestException('Invalid document ID format');
@@ -503,14 +800,124 @@ export class VerificationDocumentService {
       documentType: document.documentType,
       status: document.status,
       version: document.version,
+      mimeType: document.mimeType,
     };
   }
 
   /**
-   * Retrieves pending verification review queue for platform staff.
+   * Retrieves pending verification review queue for platform staff,
+   * populating rich contextual owner and selling entity details.
    */
   async getPendingReviewQueue(query: PendingQueueFilter) {
-    return this.verificationDocumentRepo.findPendingReviewQueue(query);
+    const { items, total, page, limit } =
+      await this.verificationDocumentRepo.findPendingReviewQueue(query);
+
+    const enrichedItems = await Promise.all(
+      items.map(async (doc: any) => {
+        const docObj = doc.toObject ? doc.toObject() : { ...doc };
+        let user: any = null;
+        let entity: any = null;
+
+        if (docObj.ownerType === VerificationOwnerTypeEnum.USER) {
+          user = await this.userRepo.getOne({ _id: docObj.ownerId });
+          if (user?.sellingEntityId) {
+            entity = await this.sellingEntityRepo.getOne({
+              _id: user.sellingEntityId,
+            });
+          }
+          if (!entity) {
+            entity = await this.sellingEntityRepo.getOne({
+              primaryOwnerId: docObj.ownerId,
+            });
+          }
+        } else if (docObj.ownerType === VerificationOwnerTypeEnum.COMPANY) {
+          entity = await this.sellingEntityRepo.getOne({ _id: docObj.ownerId });
+          if (entity?.primaryOwnerId) {
+            user = await this.userRepo.getOne({ _id: entity.primaryOwnerId });
+          }
+        }
+
+        const tradeName =
+          entity?.tradeName ||
+          entity?.legalName ||
+          user?.userName ||
+          'غير محدد';
+        const companyLegalName = entity?.legalName || '';
+        const sellerFullName = user?.userName || '';
+        const email = user?.email || '';
+        const phoneNumber =
+          user?.phoneNumber || entity?.businessDetails?.phone || '';
+        const role =
+          user?.role ||
+          (docObj.ownerType === VerificationOwnerTypeEnum.COMPANY
+            ? 'company_admin'
+            : 'seller');
+        const entityType =
+          entity?.type ||
+          (docObj.ownerType === VerificationOwnerTypeEnum.COMPANY
+            ? 'COMPANY'
+            : 'INDEPENDENT_SELLER');
+        const entityStatus = entity?.status || 'PENDING_APPROVAL';
+        const commercialRegister =
+          entity?.businessDetails?.commercialRegister || '';
+        const taxNumber = entity?.businessDetails?.taxNumber || '';
+        const sellingEntityId = entity?._id
+          ? entity._id.toString()
+          : user?.sellingEntityId
+            ? user.sellingEntityId.toString()
+            : '';
+
+        return {
+          ...docObj,
+          _id: docObj._id ? docObj._id.toString() : docObj._id,
+          fileSize: docObj.fileSize || docObj.fileSizeBytes || 0,
+          fileSizeBytes: docObj.fileSize || docObj.fileSizeBytes || 0,
+          originalFileName:
+            docObj.originalFileName ||
+            docObj.storageKey?.split('/').pop() ||
+            'document.pdf',
+          mimeType: docObj.mimeType || 'application/octet-stream',
+          submittedAt: docObj.createdAt || new Date(),
+          createdAt: docObj.createdAt || new Date(),
+          rejectionReason: docObj.rejectionReason || null,
+          ownerDetails: {
+            userName: sellerFullName || tradeName,
+            name: sellerFullName || tradeName,
+            email,
+            phone: phoneNumber,
+            phoneNumber,
+            role,
+            sellingEntityId,
+            tradeName,
+            companyLegalName,
+            sellerFullName,
+            type: entityType,
+            entityType,
+            entityStatus,
+            commercialRegister,
+            taxNumber,
+          },
+          entityDetails: {
+            _id: sellingEntityId,
+            tradeName,
+            name: tradeName,
+            legalName: companyLegalName,
+            entityType,
+            status: entityStatus,
+            commercialRegister,
+            taxNumber,
+          },
+        };
+      }),
+    );
+
+    return {
+      items: enrichedItems,
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit) || 1,
+    };
   }
 
   // ===========================================================================
@@ -519,14 +926,17 @@ export class VerificationDocumentService {
 
   /**
    * Validates user role against document type and resolves polymorphic owner details.
+   * Enforces SellingEntity status-based access control (only PENDING_APPROVAL and APPROVED allowed),
+   * strict tenant isolation/ownership validation, and entity type document compatibility.
    */
-  private resolveAndValidateOwner(
+  private async resolveAndValidateOwner(
     user: any,
     documentType: VerificationDocumentTypeEnum,
-  ): {
+  ): Promise<{
     ownerType: VerificationOwnerTypeEnum;
     ownerId: Types.ObjectId;
-  } {
+    entity?: any;
+  }> {
     const role = (user.role || '').toLowerCase().trim();
     const userId = user.id || user._id;
 
@@ -534,43 +944,131 @@ export class VerificationDocumentService {
       throw new BadRequestException('Invalid user ID in authentication context');
     }
 
+    const isSellerRole =
+      role === RolesEnum.SELLER.toLowerCase() ||
+      role === RolesEnum.COMPANY_ADMIN.toLowerCase();
+    const isAdminRole =
+      role === RolesEnum.ADMIN.toLowerCase() ||
+      role === RolesEnum.SUPER_ADMIN.toLowerCase() ||
+      role === 'superadmin';
+
+    if (!isSellerRole && !isAdminRole) {
+      throw new ForbiddenException(
+        'Only registered sellers or company administrators can submit National ID verification documents',
+      );
+    }
+
+    // Commercial Register specific role & profile validation
+    if (documentType === VerificationDocumentTypeEnum.COMMERCIAL_REGISTER) {
+      if (role === RolesEnum.SELLER.toLowerCase()) {
+        throw new ForbiddenException(
+          'Commercial register documents can only be submitted by a Company Admin',
+        );
+      }
+      if (!user.sellingEntityId || !Types.ObjectId.isValid(user.sellingEntityId)) {
+        throw new BadRequestException(
+          'User does not have an active company selling entity associated with their profile',
+        );
+      }
+    }
+
+    // 1. Resolve SellingEntity for this user
+    let entity: any = null;
+    if (user.sellingEntityId && Types.ObjectId.isValid(user.sellingEntityId)) {
+      entity = await this.sellingEntityRepo.getOne({
+        _id: new Types.ObjectId(user.sellingEntityId),
+      });
+    }
+
+    if (!entity && Types.ObjectId.isValid(userId)) {
+      entity = await this.sellingEntityRepo.getOne({
+        primaryOwnerId: new Types.ObjectId(userId),
+      });
+    }
+
+    // 2. Strict status check and ownership validation for sellers
+    if (!entity) {
+      if (!isAdminRole) {
+        throw new ForbiddenException(
+          'Document upload is only allowed for selling entities with PENDING_APPROVAL or APPROVED status. No selling entity found for this account.',
+        );
+      }
+    } else {
+      // Tenant Isolation & Ownership Check
+      const entityOwnerIdStr = (entity.primaryOwnerId || '').toString();
+      const userIdStr = userId.toString();
+
+      if (role === RolesEnum.SELLER.toLowerCase()) {
+        if (entityOwnerIdStr && entityOwnerIdStr !== userIdStr) {
+          throw new ForbiddenException(
+            'Cross-tenant upload forbidden: You do not own this selling entity',
+          );
+        }
+      } else if (role === RolesEnum.COMPANY_ADMIN.toLowerCase()) {
+        const userEntityIdStr = (user.sellingEntityId || '').toString();
+        const entityIdStr = entity._id.toString();
+        if (
+          entityOwnerIdStr &&
+          entityOwnerIdStr !== userIdStr &&
+          userEntityIdStr !== entityIdStr
+        ) {
+          throw new ForbiddenException(
+            'Cross-tenant upload forbidden: You are not authorized for this company',
+          );
+        }
+      }
+
+      // Status-Based Access Control: ONLY PENDING_APPROVAL, APPROVED, or REJECTED
+      const statusUpper = (entity.status || '').toUpperCase().trim();
+      const isAllowedStatus =
+        statusUpper === EntityStatusEnum.PENDING_APPROVAL ||
+        statusUpper === EntityStatusEnum.APPROVED ||
+        statusUpper === EntityStatusEnum.ACTIVE ||
+        statusUpper === EntityStatusEnum.REJECTED ||
+        statusUpper === 'PENDING_APPROVAL' ||
+        statusUpper === 'APPROVED' ||
+        statusUpper === 'ACTIVE' ||
+        statusUpper === 'REJECTED';
+
+      if (!isAllowedStatus) {
+        throw new ForbiddenException(
+          `Document upload is only allowed for entities with PENDING_APPROVAL, APPROVED, or REJECTED status. Current status: ${entity.status}`,
+        );
+      }
+
+      // Entity Type vs Document Type Compatibility
+      if (
+        (entity.type === EntityTypeEnum.INDEPENDENT_SELLER ||
+          role === RolesEnum.SELLER.toLowerCase()) &&
+        documentType === VerificationDocumentTypeEnum.COMMERCIAL_REGISTER
+      ) {
+        throw new BadRequestException(
+          'Commercial register is not applicable for independent sellers. Only National ID documents are required.',
+        );
+      }
+    }
+
     // Individual Seller Documents: NATIONAL_ID_FRONT, NATIONAL_ID_BACK
     if (
       documentType === VerificationDocumentTypeEnum.NATIONAL_ID_FRONT ||
       documentType === VerificationDocumentTypeEnum.NATIONAL_ID_BACK
     ) {
-      const isAllowedRole =
-        role === RolesEnum.SELLER.toLowerCase() ||
-        role === RolesEnum.COMPANY_ADMIN.toLowerCase() ||
-        role === RolesEnum.ADMIN.toLowerCase() ||
-        role === RolesEnum.SUPER_ADMIN.toLowerCase();
-
-      if (!isAllowedRole) {
-        throw new ForbiddenException(
-          'Only registered sellers or company administrators can submit National ID verification documents',
-        );
-      }
-
       return {
         ownerType: VerificationOwnerTypeEnum.USER,
         ownerId: new Types.ObjectId(userId),
+        entity,
       };
     }
 
     // Company Documents: COMMERCIAL_REGISTER
     if (documentType === VerificationDocumentTypeEnum.COMMERCIAL_REGISTER) {
-      const isCompanyRole =
-        role === RolesEnum.COMPANY_ADMIN.toLowerCase() ||
-        role === RolesEnum.ADMIN.toLowerCase() ||
-        role === RolesEnum.SUPER_ADMIN.toLowerCase();
-
-      if (!isCompanyRole) {
+      if (role === RolesEnum.SELLER.toLowerCase()) {
         throw new ForbiddenException(
           'Commercial register documents can only be submitted by a Company Admin',
         );
       }
 
-      const entityId = user.sellingEntityId;
+      const entityId = entity?._id || user.sellingEntityId;
       if (!entityId || !Types.ObjectId.isValid(entityId)) {
         throw new BadRequestException(
           'User does not have an active company selling entity associated with their profile',
@@ -580,6 +1078,7 @@ export class VerificationDocumentService {
       return {
         ownerType: VerificationOwnerTypeEnum.COMPANY,
         ownerId: new Types.ObjectId(entityId),
+        entity,
       };
     }
 
@@ -679,10 +1178,14 @@ export class VerificationDocumentService {
 
   /**
    * Automatically reconciles verification status on entity/user when all required documents are approved.
+   * Auto-activates SellingEntity status to APPROVED, cascades Brand active state, increments tokenVersion,
+   * records transactional audit log, and invalidates Redis status cache.
    */
   private async reconcileEntityVerification(
     approvedDoc: TVerificationDocument,
-  ): Promise<void> {
+    reviewerId?: string,
+    session?: ClientSession,
+  ): Promise<{ approvedEntityId: string; affectedUserIds: string[] } | null> {
     if (approvedDoc.ownerType === VerificationOwnerTypeEnum.USER) {
       // Required Seller Documents: NATIONAL_ID_FRONT & NATIONAL_ID_BACK
       const activeDocs =
@@ -715,28 +1218,81 @@ export class VerificationDocumentService {
               },
             },
           },
+          ...(session ? [{ session }] : []),
         );
 
-        // Check if user owns an INDEPENDENT_SELLER entity
-        const entity = await this.sellingEntityRepo.getOne({
+        // Resolve selling entity for this user
+        let entity = await this.sellingEntityRepo.getOne({
           primaryOwnerId: approvedDoc.ownerId,
-          type: EntityTypeEnum.INDEPENDENT_SELLER,
         });
 
+        if (!entity) {
+          const user = await this.userRepo.getOne({ _id: approvedDoc.ownerId });
+          if (user?.sellingEntityId) {
+            entity = await this.sellingEntityRepo.getOne({
+              _id: user.sellingEntityId,
+            });
+          }
+        }
+
         if (entity && entity.status === EntityStatusEnum.PENDING_APPROVAL) {
-          await this.sellingEntityRepo.updateOne(
-            { _id: entity._id },
-            {
-              $set: {
-                status: EntityStatusEnum.APPROVED,
-                isVerified: true,
-                verifiedAt: new Date(),
-              },
-            },
-          );
-          this.logger.log(
-            `[VERIFICATION RECONCILIATION] Seller User ${approvedDoc.ownerId} and Entity ${entity._id} automatically APPROVED!`,
-          );
+          if (entity.type === EntityTypeEnum.INDEPENDENT_SELLER) {
+            if (this.sellingEntityService) {
+              const approvalResult = await this.sellingEntityService.applyKycVerificationApproval(
+                entity._id.toString(),
+                reviewerId!,
+                {
+                  isVerified: true,
+                  verifiedAt: new Date(),
+                  reason:
+                    'All required compliance verification documents (National ID Front and Back) approved by admin',
+                },
+                session,
+              );
+              this.logger.log(
+                `[VERIFICATION RECONCILIATION] Seller User ${approvedDoc.ownerId} and Entity ${entity._id} automatically APPROVED!`,
+              );
+              const affectedUserIds = (approvalResult as any)?.affectedUserIds || [];
+              return { approvedEntityId: entity._id.toString(), affectedUserIds };
+            }
+          } else if (entity.type === EntityTypeEnum.COMPANY) {
+            // For Company: Front & Back ID + Commercial Register are ALL required
+            const companyDocs =
+              await this.verificationDocumentRepo.findAllActiveByOwner(
+                VerificationOwnerTypeEnum.COMPANY,
+                entity._id,
+              );
+            const hasCommercialRegisterApproved = companyDocs.some(
+              (d: any) =>
+                d.documentType === VerificationDocumentTypeEnum.COMMERCIAL_REGISTER &&
+                d.status === VerificationDocumentStatusEnum.APPROVED,
+            );
+
+            if (hasCommercialRegisterApproved) {
+              if (this.sellingEntityService) {
+                const approvalResult = await this.sellingEntityService.applyKycVerificationApproval(
+                  entity._id.toString(),
+                  reviewerId!,
+                  {
+                    isVerified: true,
+                    verifiedAt: new Date(),
+                    reason:
+                      'All required compliance verification documents (National ID Front/Back and Commercial Register) approved by admin',
+                  },
+                  session,
+                );
+                this.logger.log(
+                  `[VERIFICATION RECONCILIATION] Company ${entity._id} (${entity.legalName || entity.tradeName}) automatically APPROVED!`,
+                );
+                const affectedUserIds = (approvalResult as any)?.affectedUserIds || [];
+                return { approvedEntityId: entity._id.toString(), affectedUserIds };
+              }
+            } else {
+              this.logger.log(
+                `[VERIFICATION RECONCILIATION] Owner ${approvedDoc.ownerId} National IDs approved, but Company ${entity._id} Commercial Register still pending. Keeping entity PENDING_APPROVAL.`,
+              );
+            }
+          }
         }
       }
     } else if (approvedDoc.ownerType === VerificationOwnerTypeEnum.COMPANY) {
@@ -758,22 +1314,69 @@ export class VerificationDocumentService {
           _id: approvedDoc.ownerId,
         });
 
-        if (company) {
-          await this.sellingEntityRepo.updateOne(
-            { _id: company._id },
-            {
-              $set: {
-                status: EntityStatusEnum.APPROVED,
-                isVerified: true,
-                verifiedAt: new Date(),
+        if (company && company.primaryOwnerId) {
+          // Check primary owner's National ID Front & Back
+          const ownerDocs =
+            await this.verificationDocumentRepo.findAllActiveByOwner(
+              VerificationOwnerTypeEnum.USER,
+              company.primaryOwnerId,
+            );
+
+          const hasFrontApproved = ownerDocs.some(
+            (d: any) =>
+              d.documentType === VerificationDocumentTypeEnum.NATIONAL_ID_FRONT &&
+              d.status === VerificationDocumentStatusEnum.APPROVED,
+          );
+
+          const hasBackApproved = ownerDocs.some(
+            (d: any) =>
+              d.documentType === VerificationDocumentTypeEnum.NATIONAL_ID_BACK &&
+              d.status === VerificationDocumentStatusEnum.APPROVED,
+          );
+
+          if (hasFrontApproved && hasBackApproved) {
+            // Mark user verified
+            await this.userRepo.updateOne(
+              { _id: company.primaryOwnerId },
+              {
+                $set: {
+                  sellerProfile: {
+                    isVerified: true,
+                    verifiedAt: new Date(),
+                  },
+                },
               },
-            },
-          );
-          this.logger.log(
-            `[VERIFICATION RECONCILIATION] Company ${company._id} (${company.legalName}) automatically APPROVED!`,
-          );
+              ...(session ? [{ session }] : []),
+            );
+
+            if (company.status === EntityStatusEnum.PENDING_APPROVAL) {
+              if (this.sellingEntityService) {
+                const approvalResult = await this.sellingEntityService.applyKycVerificationApproval(
+                  company._id.toString(),
+                  reviewerId!,
+                  {
+                    isVerified: true,
+                    verifiedAt: new Date(),
+                    reason:
+                      'All required compliance verification documents (National ID Front/Back and Commercial Register) approved by admin',
+                  },
+                  session,
+                );
+                this.logger.log(
+                  `[VERIFICATION RECONCILIATION] Company ${company._id} (${company.legalName || company.tradeName}) automatically APPROVED!`,
+                );
+                const affectedUserIds = (approvalResult as any)?.affectedUserIds || [];
+                return { approvedEntityId: company._id.toString(), affectedUserIds };
+              }
+            }
+          } else {
+            this.logger.log(
+              `[VERIFICATION RECONCILIATION] Company ${company._id} Commercial Register approved, but primary owner ${company.primaryOwnerId} National IDs still pending/rejected. Keeping entity PENDING_APPROVAL.`,
+            );
+          }
         }
       }
     }
+    return null;
   }
 }

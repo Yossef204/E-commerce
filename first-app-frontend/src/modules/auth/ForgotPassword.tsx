@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { Mail, KeyRound, AlertCircle, ArrowRight, CheckCircle2 } from 'lucide-react';
-import apiClient from '../../api/client';
+import { authService } from '../../services/auth.service';
 
 export const ForgotPassword: React.FC = () => {
   const navigate = useNavigate();
@@ -14,27 +14,33 @@ export const ForgotPassword: React.FC = () => {
     e.preventDefault();
     setError(null);
     setSuccessMsg(null);
+
+    const cleanEmail = email.trim();
+    if (!cleanEmail) {
+      setError('يرجى إدخال البريد الإلكتروني');
+      return;
+    }
+
     setIsLoading(true);
 
     try {
-      const response = await apiClient.post('/auth/forgot-password', {
-        email: email.trim(),
-      });
+      const response = await authService.forgotPassword(cleanEmail);
 
       const msg =
-        response.data?.message ||
+        response?.message ||
         'تم إرسال رمز التحقق (OTP) بنجاح إلى بريدك الإلكتروني.';
       setSuccessMsg(msg);
 
       // Auto redirect to reset password page after 1.5s
       setTimeout(() => {
-        navigate(`/reset-password?email=${encodeURIComponent(email.trim())}`);
+        navigate(`/reset-password?email=${encodeURIComponent(cleanEmail)}`);
       }, 1500);
     } catch (err: any) {
       const msg =
         err.response?.data?.message ||
+        err.message ||
         'تعذر إرسال رمز التحقق. يرجى التأكد من صحة البريد الإلكتروني والمحاولة مرة أخرى.';
-      setError(msg);
+      setError(Array.isArray(msg) ? msg.join(' | ') : msg);
     } finally {
       setIsLoading(false);
     }

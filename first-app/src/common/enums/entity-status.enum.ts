@@ -3,5 +3,6 @@ export enum EntityStatusEnum {
   APPROVED = 'APPROVED',
   ACTIVE = 'ACTIVE',
   REJECTED = 'REJECTED',
+  SUSPENDED = 'SUSPENDED',
   DEACTIVATED = 'DEACTIVATED',
 }

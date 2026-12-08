@@ -297,24 +297,36 @@ export class PermissionsGuard implements CanActivate {
     }
 
     // 3. Permission Resolution
-    const defaultPerms = (getDefaultPermissionsForRole(user.role || RolesEnum.CUSTOMER) as string[]) || [];
+    let defaultPerms = (getDefaultPermissionsForRole(user.role || RolesEnum.CUSTOMER) as string[]) || [];
     let tokenPerms = Array.isArray(user.permissions) ? user.permissions : [];
 
     if (isVerifiedSuperAdmin) {
+      user.isSuperAdmin = true;
       // Verified Super Admin is granted all canonical platform permissions
       tokenPerms = Array.from(
         new Set([...tokenPerms, ...evalResult.permissions, ...DEFAULT_SUPER_ADMIN_PERMISSIONS]),
       );
       user.permissions = tokenPerms;
     } else {
+      user.isSuperAdmin = false;
       // Anti-Spoofing: Strip platform.super_admin from unauthorized callers
       tokenPerms = tokenPerms.filter(
         (p: string) => p !== Permission.PLATFORM_SUPER_ADMIN && p !== 'platform.super_admin',
       );
       if (evalResult.permissions.length > 0) {
-        tokenPerms = Array.from(new Set([...tokenPerms, ...evalResult.permissions]));
+        tokenPerms = Array.from(
+          new Set([
+            ...tokenPerms,
+            ...evalResult.permissions.filter(
+              (p: string) => p !== Permission.PLATFORM_SUPER_ADMIN && p !== 'platform.super_admin',
+            ),
+          ]),
+        );
       }
       user.permissions = tokenPerms;
+      defaultPerms = defaultPerms.filter(
+        (p: string) => p !== Permission.PLATFORM_SUPER_ADMIN && p !== 'platform.super_admin',
+      );
     }
 
     const userPermissions = new Set<string>([...tokenPerms, ...defaultPerms]);

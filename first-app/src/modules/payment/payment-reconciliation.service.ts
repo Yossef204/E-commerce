@@ -2,7 +2,10 @@ import {
   Injectable,
   Logger,
   ConflictException,
+  Optional,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import * as crypto from 'crypto';
 import { Connection } from 'mongoose';
 import { InjectConnection } from '@nestjs/mongoose';
 import { PaymentAttemptRepo } from '../../models/payment/payment-attempt.repository';
@@ -18,6 +21,10 @@ import { PaymentAttemptStatusEnum, TPaymentAttempt } from '../../models/payment/
 import { PaymentStatusEnum } from '../../common/enums/payment-status.enum';
 import { MainOrderStatusEnum } from '../../common/enums/main-order-status.enum';
 import { EntityOrderStatusEnum } from '../../common/enums/entity-order-status.enum';
+import {
+  validateMonetaryAmount,
+  validateProviderAmountCents,
+} from '../../common/utils/financial-precision.util';
 
 export interface ReconciliationOutcome {
   success: boolean;
@@ -50,6 +57,7 @@ export class PaymentReconciliationService {
     private readonly inventoryRepo: InventoryRepo,
     private readonly paymentOutboxService: PaymentOutboxService,
     private readonly paymobProvider: PaymobPaymentProvider,
+    @Optional() private readonly configService?: ConfigService,
   ) {}
 
   /**
@@ -122,11 +130,12 @@ export class PaymentReconciliationService {
     workerId: string = `worker-${process.pid}-${Date.now()}`,
   ): Promise<ReconciliationOutcome> {
     const attemptId = attempt.attemptId;
+    const claimWorkerId = `${workerId}:${crypto.randomUUID()}`;
 
     // Phase 1: Atomically claim attempt with bounded lease
     const claimed = await this.paymentAttemptRepo.claimAttemptForReconciliation(
       attemptId,
-      workerId,
+      claimWorkerId,
       PaymentReconciliationService.DEFAULT_LEASE_MS,
     );
 
@@ -142,6 +151,16 @@ export class PaymentReconciliationService {
       };
     }
 
+    const expectedAttempts = claimed.providerMetadata?.reconciliationAttempts;
+    const fencedAttemptFilter: Record<string, any> = {
+      _id: claimed._id,
+      status: { $in: [PaymentAttemptStatusEnum.PENDING, PaymentAttemptStatusEnum.INITIATED] },
+      'providerMetadata.reconciliationWorkerId': claimWorkerId,
+      ...(expectedAttempts !== undefined
+        ? { 'providerMetadata.reconciliationAttempts': expectedAttempts }
+        : {}),
+    };
+
     // Phase 2: Remote gateway inquiry outside MongoDB transaction
     const providerTxnId = claimed.providerTransactionId || claimed.providerMetadata?.providerTransactionId;
     const providerOrderId = claimed.providerOrderId || claimed.providerMetadata?.providerOrderId;
@@ -153,9 +172,43 @@ export class PaymentReconciliationService {
     } else if (providerOrderId) {
       const txns = await this.paymobProvider.inquireOrderTransactions(providerOrderId);
       if (Array.isArray(txns) && txns.length > 0) {
-        remoteTxn = txns.find(
+        const expectedCurrency = ((claimed as any).currency || 'EGP').toUpperCase();
+        const expectedAmountCents = (claimed as any).amountCents;
+        const expectedMerchantOrderId =
+          claimed.merchantOrderReference ||
+          (claimed as any).merchantOrderId ||
+          (claimed as any).providerMetadata?.merchantOrderId;
+
+        const correlatedCandidates = txns.filter((t: any) => {
+          if (t.currency && String(t.currency).toUpperCase() !== expectedCurrency) return false;
+          if (expectedAmountCents !== undefined && t.amount_cents !== undefined) {
+            if (Number(t.amount_cents) !== Number(expectedAmountCents)) return false;
+          }
+          const candidateMerchantOrder = t.order?.merchant_order_id ?? t.merchant_order_id;
+          if (expectedMerchantOrderId && candidateMerchantOrder) {
+            if (String(candidateMerchantOrder) !== String(expectedMerchantOrderId)) return false;
+          }
+          return true;
+        });
+
+        const matchingSuccess = correlatedCandidates.filter(
           (t: any) => t.success === true && !t.is_voided && !t.is_refunded,
-        ) || txns[txns.length - 1];
+        );
+        if (matchingSuccess.length > 1) {
+          this.logger.warn(
+            `[Reconciliation Worker] Ambiguous multiple matching transactions (${matchingSuccess.length}) for attempt ${attemptId}`,
+          );
+          return {
+            success: false,
+            status: 'INCONCLUSIVE',
+            attemptId,
+            reason: 'AMBIGUOUS_CANDIDATES: Multiple matching provider transactions found; manual review required',
+          };
+        }
+        remoteTxn =
+          matchingSuccess[0] ||
+          correlatedCandidates[correlatedCandidates.length - 1] ||
+          null;
       }
     }
 
@@ -168,7 +221,7 @@ export class PaymentReconciliationService {
           `[Reconciliation Worker] Max reconciliation attempts reached (${currentAttempts}) for attempt ${attemptId}. Transitioning to CONFLICT / REQUIRES_MANUAL_REVIEW.`,
         );
         await this.paymentAttemptRepo.updateOne(
-          { _id: claimed._id },
+          fencedAttemptFilter,
           {
             $set: {
               status: PaymentAttemptStatusEnum.CONFLICT,
@@ -213,6 +266,60 @@ export class PaymentReconciliationService {
       const txnIdStr = String(remoteTxn.id || providerTxnId);
       const paymobOrderStr = String(remoteTxn.order?.id || providerOrderId || '');
 
+      // Reconciliation is an independent success path, so it must apply the same
+      // persisted-attempt correlation checks before any order/payment transition.
+      let remoteAmountCents: number;
+      try {
+        remoteAmountCents = validateProviderAmountCents(remoteTxn.amount_cents);
+      } catch (err: any) {
+        return {
+          success: false,
+          status: 'INCONCLUSIVE',
+          attemptId,
+          reason: `Provider amount is missing or invalid: ${err.message}`,
+        };
+      }
+      const remoteCurrency = String(remoteTxn.currency ?? '').trim().toUpperCase();
+      const remoteIntegrationId = String(remoteTxn.integration_id ?? '').trim();
+      const configuredIntegrations = [
+        this.configService?.get<string>('paymob.integrationIdCard') ||
+          this.configService?.get<string>('PAYMOB_INTEGRATION_ID_CARD') ||
+          this.configService?.get<string>('PAYMOB_INTEGRATION_ID'),
+        this.configService?.get<string>('paymob.integrationIdWallet') ||
+          this.configService?.get<string>('PAYMOB_INTEGRATION_ID_WALLET'),
+      ]
+        .map((value) => String(value || '').trim())
+        .filter(Boolean);
+      const remoteMerchantReference = String(
+        remoteTxn.order?.merchant_order_id ?? remoteTxn.merchant_order_id ?? '',
+      ).trim();
+      if (
+        (providerTxnId && txnIdStr !== String(providerTxnId)) ||
+        !txnIdStr ||
+        !providerOrderId ||
+        !remoteTxn.order?.id ||
+        paymobOrderStr !== String(providerOrderId) ||
+        !claimed.merchantOrderReference ||
+        remoteMerchantReference !== claimed.merchantOrderReference ||
+        !Number.isSafeInteger(claimed.amountCents) ||
+        claimed.amountCents <= 0 ||
+        remoteAmountCents !== claimed.amountCents ||
+        !claimed.currency ||
+        remoteCurrency !== String(claimed.currency).trim().toUpperCase() ||
+        configuredIntegrations.length === 0 ||
+        !remoteIntegrationId ||
+        !configuredIntegrations.includes(remoteIntegrationId) ||
+        (claimed.integrationId !== undefined &&
+          remoteIntegrationId !== String(claimed.integrationId))
+      ) {
+        return {
+          success: false,
+          status: 'INCONCLUSIVE',
+          attemptId,
+          reason: 'Provider transaction does not match the persisted payment attempt',
+        };
+      }
+
       let outcomeStatus: 'CAPTURED_AND_PAID' | 'LATE_CAPTURE_QUARANTINED' = 'CAPTURED_AND_PAID';
 
       await runSafeTransaction(this.connection, async (session) => {
@@ -233,11 +340,51 @@ export class PaymentReconciliationService {
           );
         }
 
+        let expectedAmountCents: number;
+        try {
+          expectedAmountCents = validateMonetaryAmount(
+            mainOrder.totalAmount,
+            payment.currency || claimed.currency,
+          ).amountCents;
+        } catch (err: any) {
+          throw new ConflictException(`Order amount cannot be reconciled: ${err.message}`);
+        }
+        if (
+          expectedAmountCents !== claimed.amountCents ||
+          String(payment.mainOrderId) !== String(mainOrder._id) ||
+          String(claimed.orderId) !== String(mainOrder._id) ||
+          String(claimed.paymentId) !== String(payment._id) ||
+          String(payment.currency || claimed.currency).trim().toUpperCase() !== remoteCurrency
+        ) {
+          throw new ConflictException(
+            'Persisted payment, attempt, and order associations or amounts do not match provider transaction',
+          );
+        }
+
         // LATE CAPTURE AFTER ORDER CANCELLATION POLICY
         if (mainOrder.status === MainOrderStatusEnum.CANCELLED) {
           this.logger.warn(
             `[SECURITY AUDIT] Reconciled remote SUCCESS for CANCELLED Order #${mainOrder.orderNumber} (attempt: ${attemptId}, txn: ${txnIdStr}). Quarantining for refund with zero stock re-reservation.`,
           );
+
+          const fencedLateAttempt = await this.paymentAttemptRepo.updateOne(
+            fencedAttemptFilter,
+            {
+              $set: {
+                status: PaymentAttemptStatusEnum.SUCCESS,
+                providerTransactionId: txnIdStr,
+                providerOrderId: paymobOrderStr,
+                'providerMetadata.lateCaptureAfterCancellation': true,
+                'providerMetadata.reconciledAt': new Date(),
+              },
+            },
+            { session },
+          );
+          if (!fencedLateAttempt) {
+            throw new ConflictException(
+              `Reconciliation lease lost or attempt ${attemptId} already finalized by another worker`,
+            );
+          }
 
           await this.paymentRepo.updateOne(
             { _id: payment._id },
@@ -250,20 +397,6 @@ export class PaymentReconciliationService {
                   updatedAt: new Date(),
                   note: `Late capture discovered during reconciliation for CANCELLED order via txn ${txnIdStr}. Quarantined for refund.`,
                 },
-              },
-            },
-            { session },
-          );
-
-          await this.paymentAttemptRepo.updateOne(
-            { _id: claimed._id },
-            {
-              $set: {
-                status: PaymentAttemptStatusEnum.SUCCESS,
-                providerTransactionId: txnIdStr,
-                providerOrderId: paymobOrderStr,
-                'providerMetadata.lateCaptureAfterCancellation': true,
-                'providerMetadata.reconciledAt': new Date(),
               },
             },
             { session },
@@ -287,8 +420,32 @@ export class PaymentReconciliationService {
           return;
         }
 
+        // Fence-claim PaymentAttempt FIRST inside the transaction so stale workers abort
+        // before mutating Payment, MainOrder, EntityOrder, StockReservation, Inventory, or Outbox.
+        const fencedSuccessAttempt = await this.paymentAttemptRepo.updateOne(
+          fencedAttemptFilter,
+          {
+            $set: {
+              status: PaymentAttemptStatusEnum.SUCCESS,
+              providerTransactionId: txnIdStr,
+              providerOrderId: paymobOrderStr,
+              'providerMetadata.reconciledAt': new Date(),
+              'providerMetadata.capturedAt': new Date(),
+            },
+          },
+          { session },
+        );
+        if (!fencedSuccessAttempt) {
+          throw new ConflictException(
+            `Reconciliation lease lost or attempt ${attemptId} already finalized by another worker`,
+          );
+        }
+
         // If order is active and payment is not already captured: commit reservations & fulfill
-        if (payment.status !== PaymentStatusEnum.CAPTURED) {
+        if (
+          payment.status !== PaymentStatusEnum.CAPTURED &&
+          mainOrder.status === MainOrderStatusEnum.PENDING_PAYMENT
+        ) {
           const activeReservations = await this.stockReservationRepo.findActiveByOrderId(
             mainOrder._id,
             { session },
@@ -411,21 +568,6 @@ export class PaymentReconciliationService {
           );
         }
 
-        // Mark PaymentAttempt SUCCESS
-        await this.paymentAttemptRepo.updateOne(
-          { _id: claimed._id },
-          {
-            $set: {
-              status: PaymentAttemptStatusEnum.SUCCESS,
-              providerTransactionId: txnIdStr,
-              providerOrderId: paymobOrderStr,
-              'providerMetadata.reconciledAt': new Date(),
-              'providerMetadata.capturedAt': new Date(),
-            },
-          },
-          { session },
-        );
-
         outcomeStatus = 'CAPTURED_AND_PAID';
       });
 
@@ -444,31 +586,41 @@ export class PaymentReconciliationService {
         remoteTxn.txn_response_code ||
         `Transaction failed or voided with provider`;
 
-      await this.paymentAttemptRepo.updateOne(
-        { _id: claimed._id },
-        {
-          $set: {
-            status: PaymentAttemptStatusEnum.FAILED,
-            providerTransactionId: remoteTxn.id ? String(remoteTxn.id) : undefined,
-            errorMessage: errorMsg,
-            'providerMetadata.reconciledAt': new Date(),
-          },
-        },
-      );
-
-      await this.paymentRepo.updateOne(
-        { _id: claimed.paymentId, status: PaymentStatusEnum.PENDING },
-        {
-          status: PaymentStatusEnum.FAILED,
-          $push: {
-            statusHistory: {
-              status: PaymentStatusEnum.FAILED,
-              updatedAt: new Date(),
-              note: `Marked FAILED via PaymentReconciliationService: ${errorMsg}`,
+      await runSafeTransaction(this.connection, async (session) => {
+        const fencedUpdate = await this.paymentAttemptRepo.updateOne(
+          fencedAttemptFilter,
+          {
+            $set: {
+              status: PaymentAttemptStatusEnum.FAILED,
+              providerTransactionId: remoteTxn.id ? String(remoteTxn.id) : undefined,
+              errorMessage: errorMsg,
+              'providerMetadata.reconciledAt': new Date(),
             },
           },
-        },
-      );
+          { session },
+        );
+
+        if (!fencedUpdate) {
+          throw new ConflictException(
+            `Reconciliation lease lost or attempt ${attemptId} already finalized by another worker`,
+          );
+        }
+
+        await this.paymentRepo.updateOne(
+          { _id: claimed.paymentId, status: PaymentStatusEnum.PENDING },
+          {
+            status: PaymentStatusEnum.FAILED,
+            $push: {
+              statusHistory: {
+                status: PaymentStatusEnum.FAILED,
+                updatedAt: new Date(),
+                note: `Marked FAILED via PaymentReconciliationService: ${errorMsg}`,
+              },
+            },
+          },
+          { session },
+        );
+      });
 
       return {
         success: true,

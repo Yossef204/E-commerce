@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { OrderController } from './order.controller';
 import { OrderService } from './order.service';
+import { OrderAuditListener } from './listeners/order-audit.listener';
 import { OrderFactory } from './factory/order.factory';
 import { OrderMongoModule } from '../../shared/modules/order.mongo.module';
 import { InventoryMongoModule } from '../../shared/modules/inventory.mongo.module';
@@ -16,6 +17,8 @@ import { CouponModule } from '../coupon/coupon.module';
 import { SharedPaymentModule } from '../../shared/payment/shared-payment.module';
 import { NotificationModule } from '../notification/notification.module';
 import { MailModule } from '../../shared/mailer/mail.module';
+import { IdempotencyMongoModule } from '../../shared/modules/idempotency.mongo.module';
+import { CheckoutIdempotencyService } from '../idempotency/checkout-idempotency.service';
 
 @Module({
   imports: [
@@ -27,6 +30,7 @@ import { MailModule } from '../../shared/mailer/mail.module';
     EscrowMongoModule,
     LedgerMongoModule,
     PaymentMongoModule,
+    IdempotencyMongoModule,
     PermissionsModule,
     JwtModule,
     CouponModule,
@@ -35,7 +39,7 @@ import { MailModule } from '../../shared/mailer/mail.module';
     MailModule,
   ],
   controllers: [OrderController],
-  providers: [OrderService, OrderFactory],
+  providers: [OrderService, OrderFactory, CheckoutIdempotencyService, OrderAuditListener],
   exports: [OrderService],
 })
 export class OrderModule {}

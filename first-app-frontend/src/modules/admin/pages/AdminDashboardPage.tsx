@@ -1,4 +1,5 @@
 import React from 'react';
+import { Link } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
   Coins,
@@ -10,6 +11,7 @@ import {
   Building2,
   UserCheck,
   PackageCheck,
+  FileCheck,
   AlertTriangle,
   RotateCcw,
   AlertCircle,
@@ -182,51 +184,79 @@ export const AdminDashboardPage: React.FC = () => {
           )}
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          <div className="p-4 rounded-xl bg-slate-50 border border-slate-100 flex items-center justify-between">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <Link
+            to="/admin/entities"
+            className="p-4 rounded-xl bg-slate-50 border border-slate-100 hover:border-blue-300 hover:bg-blue-50/40 hover:shadow-sm transition-all flex items-center justify-between group cursor-pointer"
+          >
             <div className="flex items-center gap-3">
-              <div className="p-2.5 bg-blue-100 text-blue-700 rounded-lg">
+              <div className="p-2.5 bg-blue-100 text-blue-700 rounded-lg group-hover:scale-105 transition-transform">
                 <Building2 className="w-5 h-5" />
               </div>
               <div>
                 <div className="text-xs font-bold text-slate-700">تسجيل الشركات المعلق</div>
-                <div className="text-[11px] text-slate-400">بانتظار اعتماد السجل والبطاقة الضريبية</div>
+                <div className="text-[11px] text-slate-400">بانتظار اعتماد السجل والبيانات</div>
               </div>
             </div>
-            <div className="text-xl font-black text-slate-900">
+            <div className="text-xl font-black text-slate-900 group-hover:text-blue-700 transition-colors">
               {data.approvalsCenter.pendingCompanyRegistrations}
             </div>
-          </div>
+          </Link>
 
-          <div className="p-4 rounded-xl bg-slate-50 border border-slate-100 flex items-center justify-between">
+          <Link
+            to="/admin/entities"
+            className="p-4 rounded-xl bg-slate-50 border border-slate-100 hover:border-purple-300 hover:bg-purple-50/40 hover:shadow-sm transition-all flex items-center justify-between group cursor-pointer"
+          >
             <div className="flex items-center gap-3">
-              <div className="p-2.5 bg-purple-100 text-purple-700 rounded-lg">
+              <div className="p-2.5 bg-purple-100 text-purple-700 rounded-lg group-hover:scale-105 transition-transform">
                 <UserCheck className="w-5 h-5" />
               </div>
               <div>
                 <div className="text-xs font-bold text-slate-700">البائعين المستقلين المعلقين</div>
-                <div className="text-[11px] text-slate-400">بانتظار التحقق من الرقم القومي والبيانات</div>
+                <div className="text-[11px] text-slate-400">بانتظار التحقق واعتماد المتجر</div>
               </div>
             </div>
-            <div className="text-xl font-black text-slate-900">
+            <div className="text-xl font-black text-slate-900 group-hover:text-purple-700 transition-colors">
               {data.approvalsCenter.pendingIndependentSellers}
             </div>
-          </div>
+          </Link>
 
-          <div className="p-4 rounded-xl bg-slate-50 border border-slate-100 flex items-center justify-between">
+          <Link
+            to="/admin/kyc-review"
+            className="p-4 rounded-xl bg-amber-50/60 border border-amber-200/80 hover:border-amber-400 hover:bg-amber-100/60 hover:shadow-sm transition-all flex items-center justify-between group cursor-pointer"
+          >
             <div className="flex items-center gap-3">
-              <div className="p-2.5 bg-amber-100 text-amber-700 rounded-lg">
+              <div className="p-2.5 bg-amber-200 text-amber-900 rounded-lg group-hover:scale-105 transition-transform">
+                <FileCheck className="w-5 h-5" />
+              </div>
+              <div>
+                <div className="text-xs font-bold text-amber-950">مستندات التوثيق (KYC)</div>
+                <div className="text-[11px] text-amber-700">تدقيق واعتماد الهوية والسجلات</div>
+              </div>
+            </div>
+            <div className="text-[11px] font-extrabold text-amber-800 bg-amber-200/70 px-2.5 py-1 rounded-lg flex items-center gap-1 group-hover:bg-amber-300/80 transition-colors">
+              <span>فحص الطابور</span>
+              <span className="text-xs">&larr;</span>
+            </div>
+          </Link>
+
+          <Link
+            to="/admin/products"
+            className="p-4 rounded-xl bg-slate-50 border border-slate-100 hover:border-emerald-300 hover:bg-emerald-50/40 hover:shadow-sm transition-all flex items-center justify-between group cursor-pointer"
+          >
+            <div className="flex items-center gap-3">
+              <div className="p-2.5 bg-emerald-100 text-emerald-700 rounded-lg group-hover:scale-105 transition-transform">
                 <PackageCheck className="w-5 h-5" />
               </div>
               <div>
                 <div className="text-xs font-bold text-slate-700">المنتجات بانتظار الاعتماد</div>
-                <div className="text-[11px] text-slate-400">منتجات وتعديلات جديدة تنتظر الفحص</div>
+                <div className="text-[11px] text-slate-400">منتجات جديدة تنتظر الفحص</div>
               </div>
             </div>
-            <div className="text-xl font-black text-slate-900">
+            <div className="text-xl font-black text-slate-900 group-hover:text-emerald-700 transition-colors">
               {data.approvalsCenter.productsPendingApproval}
             </div>
-          </div>
+          </Link>
         </div>
       </div>
 

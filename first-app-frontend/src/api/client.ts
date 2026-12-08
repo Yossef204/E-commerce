@@ -1,10 +1,17 @@
 import axios, { AxiosError, type InternalAxiosRequestConfig } from 'axios';
 import { useAuthStore } from '../store/useAuthStore';
 
-const BASE_URL = import.meta.env.VITE_API_BASE_URL || 'https://meadow-unfactual-hyun.ngrok-free.dev' ;
+const rawBaseUrl =
+  import.meta.env.VITE_API_BASE_URL ||
+  'https://meadow-unfactual-hyun.ngrok-free.dev';
+
+// Ensure no trailing /api or trailing slash in BASE_URL so routes like /auth/register-seller
+// are dispatched directly to <NGROK_BASE_URL>/auth/register-seller without an unintended /api prefix.
+const BASE_URL = rawBaseUrl.replace(/\/api\/?$/, '').replace(/\/+$/, '');
 
 export const apiClient = axios.create({
   baseURL: BASE_URL,
+  withCredentials: true,
   headers: {
     'Content-Type': 'application/json',
     'ngrok-skip-browser-warning': 'true',
@@ -29,12 +36,15 @@ const processQueue = (error: any, token: string | null = null) => {
   failedQueue = [];
 };
 
-// 1. Request Interceptor: حقن الـ Access Token تلقائياً
+// 1. Request Interceptor: حقن الـ Access Token تلقائياً وضمان هيدر ngrok
 apiClient.interceptors.request.use(
   (config: InternalAxiosRequestConfig) => {
     const token = useAuthStore.getState().token;
-    if (token && config.headers) {
-      config.headers.Authorization = `Bearer ${token}`;
+    if (config.headers) {
+      if (token) {
+        config.headers.Authorization = `Bearer ${token}`;
+      }
+      config.headers['ngrok-skip-browser-warning'] = 'true';
     }
     return config;
   },

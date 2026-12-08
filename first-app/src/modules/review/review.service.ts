@@ -5,6 +5,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { Types } from 'mongoose';
 import { ReviewRepo } from '../../models/review/review.repository';
@@ -12,6 +13,8 @@ import { ProductRepo } from '../../models/product/product.repository';
 import { MainOrderRepo } from '../../models/order/main-order.repository';
 import { EntityOrderRepo } from '../../models/order/entity-order.repository';
 import { EntityOrderStatusEnum } from '../../common/enums/entity-order-status.enum';
+import { SellingEntityRepo } from '../../models/selling-entity/selling-entity.repository';
+import { EntityStatusEnum } from '../../common/enums/entity-status.enum';
 import { CreateReviewDto } from './dto/create-review.dto';
 
 @Injectable()
@@ -23,6 +26,7 @@ export class ReviewService {
     private readonly productRepo: ProductRepo,
     private readonly mainOrderRepo: MainOrderRepo,
     private readonly entityOrderRepo: EntityOrderRepo,
+    @Optional() private readonly sellingEntityRepo?: SellingEntityRepo,
   ) {}
 
   /**
@@ -82,6 +86,28 @@ export class ReviewService {
     const product = await this.productRepo.getOne({ _id: productId });
     if (!product) {
       throw new NotFoundException('المنتج المطلوب تقييمه غير موجود');
+    }
+
+    // Verify parent merchant status:
+    // Permanently REJECTED merchants are strictly prohibited from receiving new reviews.
+    // SUSPENDED merchants retain the ability to receive legitimate verified-purchase reviews.
+    if (!product.sellingEntityId || !Types.ObjectId.isValid(product.sellingEntityId.toString())) {
+      throw new BadRequestException('معرف المتجر التابع له المنتج غير صالح');
+    }
+
+    if (this.sellingEntityRepo) {
+      const merchant = await this.sellingEntityRepo.getOne({
+        _id: new Types.ObjectId(product.sellingEntityId.toString()),
+      });
+      if (!merchant) {
+        throw new NotFoundException('متجر البائع المطلوب غير موجود');
+      }
+      const mStatus = (merchant.status || '').toUpperCase().trim();
+      if (mStatus === EntityStatusEnum.REJECTED) {
+        throw new ForbiddenException(
+          'لا يمكن إضافة تقييمات لمنتجات متجر تم حظره أو رفضه من قبل الإدارة',
+        );
+      }
     }
 
     // 1. Verify eligibility (Delivered order + No duplicate)
