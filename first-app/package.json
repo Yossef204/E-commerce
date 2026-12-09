@@ -27,7 +27,7 @@
     "@keyv/redis": "^5.1.6",
     "@nestjs-modules/mailer": "^2.3.7",
     "@nestjs/apollo": "^13.0.0",
-    "@nestjs/cache-manager": "^12.0.0",
+    "@nestjs/cache-manager": "^2.2.2",
     "@nestjs/common": "^11.0.1",
     "@nestjs/config": "^4.0.4",
     "@nestjs/core": "^11.0.1",
