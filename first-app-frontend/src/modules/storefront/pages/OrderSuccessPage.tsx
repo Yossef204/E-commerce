@@ -23,10 +23,6 @@ export const OrderSuccessPage: React.FC = () => {
 const initMain = initialStateOrder && (initialStateOrder.mainOrder || initialStateOrder.masterOrder || initialStateOrder.order || initialStateOrder);
 const initAmt = initMain ? (initMain.totalAmount !== undefined ? initMain.totalAmount : (initMain.grandTotal !== undefined ? initMain.grandTotal : (initMain.finalAmount !== undefined ? initMain.finalAmount : (initMain.itemsSubtotal !== undefined ? initMain.itemsSubtotal : initMain.subtotal)))) : undefined;
 const hasInitialAmount = initAmt !== undefined && initAmt !== null;
-const initialStateOrder = location.state && location.state.order ? location.state.order : null;
-const initMain = initialStateOrder && (initialStateOrder.mainOrder || initialStateOrder.masterOrder || initialStateOrder.order || initialStateOrder);
-const initAmt = initMain ? (initMain.totalAmount !== undefined ? initMain.totalAmount : (initMain.grandTotal !== undefined ? initMain.grandTotal : (initMain.finalAmount !== undefined ? initMain.finalAmount : (initMain.itemsSubtotal !== undefined ? initMain.itemsSubtotal : initMain.subtotal)))) : undefined;
-const hasInitialAmount = typeof initAmt === 'number' ? initAmt > 0 : Boolean(initAmt && Number(initAmt) > 0);
 const [order, setOrder] = useState<any>(hasInitialAmount ? initialStateOrder : null);
 const [loading, setLoading] = useState<boolean>(!hasInitialAmount);
 
