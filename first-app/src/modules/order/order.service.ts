@@ -814,7 +814,7 @@ export class OrderService {
     );
   }
 
-  private sendCodOtpEmailAsync(
+  private async sendCodOtpEmailAsync(
     to: string,
     name: string,
     otp: string,
@@ -825,7 +825,7 @@ export class OrderService {
       return;
     }
 
-    Promise.race([
+    try { await Promise.race([
       this.mailService.send({
         to,
         subject: `رمز تأكيد طلب الدفع عند الاستلام #${orderNumber}`,
@@ -852,11 +852,11 @@ export class OrderService {
         `,
       }),
       new Promise((_, reject) =>
-        setTimeout(() => reject(new Error('Email sending timed out (5s limit)')), 5000),
+        setTimeout(() => reject(new Error('Email sending timed out (15s limit)')), 15000),
       ),
-    ]).catch((err) => {
+      ]); } catch (err: any) {
       this.logger.warn(`[COD Mail] Error sending email to ${to}: ${err.message}`);
-    });
+    }
   }
 
   async checkout(customerIdStr: string, checkoutDto: CheckoutDto) {
@@ -1654,7 +1654,7 @@ export class OrderService {
         : '010****1234';
 
       // 2. Send email asynchronously (Fire-and-forget with timeout safeguard)
-      this.sendCodOtpEmailAsync(
+      await this.sendCodOtpEmailAsync(
         customerEmail,
         customerName,
         otp,
@@ -3073,7 +3073,7 @@ export class OrderService {
       : '010****1234';
 
     // Send new email immediately & non-blocking
-    this.sendCodOtpEmailAsync(
+    await this.sendCodOtpEmailAsync(
       customerEmail,
       customerName,
       newOtp,
