@@ -54,7 +54,7 @@
     "lodash": "^4.18.1",
     "mongoose": "^9.9.1",
     "nodemailer": "^9.1.0",
-    "pdfkit": "^0.21.0",
+    "pdfkit": "0.20.2",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1",
     "slugify": "^1.6.9",
@@ -117,8 +117,5 @@
     "transformIgnorePatterns": [
       "node_modules/(?!(@nestjs/cache-manager|@nestjs/event-emitter|@nestjs/mapped-types|cache-manager)/)"
     ]
-  },
-  "overrides": {
-    "fontkit": "2.0.4"
   }
 }
