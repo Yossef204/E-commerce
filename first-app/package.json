@@ -34,7 +34,7 @@
     "@nestjs/event-emitter": "^2.1.0",
     "@nestjs/graphql": "^13.0.0",
     "@nestjs/jwt": "^11.0.2",
-    "@nestjs/mapped-types": "*",
+    "@nestjs/mapped-types": "^2.1.0",
     "@nestjs/mongoose": "^11.0.4",
     "@nestjs/platform-express": "^11.0.1",
     "@nestjs/platform-socket.io": "^11.0.0",
