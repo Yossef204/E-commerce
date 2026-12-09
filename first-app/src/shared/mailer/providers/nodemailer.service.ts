@@ -21,9 +21,9 @@ export class NodemailerService implements IMailerService {
       port,
       secure,
       auth: user ? { user, pass } : undefined,
-      connectionTimeout: 5000,
-      greetingTimeout: 5000,
-      socketTimeout: 5000,
+      connectionTimeout: 15000,
+      greetingTimeout: 15000,
+      socketTimeout: 15000,
     });
   }
 

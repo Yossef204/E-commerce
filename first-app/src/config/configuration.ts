@@ -13,7 +13,7 @@ export default () => ({
     email: process.env.EMAIL as string,
     password: process.env.PASSWORD_EMAIL_NODEMAILER as string,
     host: process.env.MAIL_HOST as string,
-    port: process.env.MAIL_PORT || 456,
+    port: Number(process.env.MAIL_PORT) || 465,
   },
   s3: {
     access: process.env.S3_ACCESS_KEY as string,
