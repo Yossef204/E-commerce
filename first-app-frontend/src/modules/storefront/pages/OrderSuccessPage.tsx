@@ -19,39 +19,20 @@ export const OrderSuccessPage: React.FC = () => {
   const location = useLocation();
   const user = useAuthStore((state) => state.user);
 
-  const [order, setOrder] = useState<any>(location.state?.order || null);
-  const [loading, setLoading] = useState<boolean>(!location.state?.order);
+  const initialStateOrder = location.state && location.state.order ? location.state.order : null;
+const initMain = initialStateOrder && (initialStateOrder.mainOrder || initialStateOrder.masterOrder || initialStateOrder.order || initialStateOrder);
+const initAmt = initMain ? (initMain.totalAmount !== undefined ? initMain.totalAmount : (initMain.grandTotal !== undefined ? initMain.grandTotal : (initMain.finalAmount !== undefined ? initMain.finalAmount : (initMain.itemsSubtotal !== undefined ? initMain.itemsSubtotal : initMain.subtotal)))) : undefined;
+const hasInitialAmount = initAmt !== undefined && initAmt !== null;
+const [order, setOrder] = useState<any>(initialStateOrder);
+const [loading, setLoading] = useState<boolean>(!hasInitialAmount);
 
-  useEffect(() => {
-    if (order || !id || !user?.id) return;
-
-    const fetchOrder = async () => {
-      try {
-        setLoading(true);
-        const res = await apiClient.get(`/orders/my-orders/${user.id}`);
-        const ordersList = res.data?.data || res.data || [];
-        const found = ordersList.find(
-          (o: any) => o._id === id || o.id === id || o.orderNumber === id,
-        );
-        if (found) {
-          setOrder(found);
-        }
-      } catch (err) {
-        console.error('Failed to fetch order details', err);
-      } finally {
-        setLoading(false);
-      }
-    };
-
-    fetchOrder();
-  }, [id, user?.id, order]);
+  useEffect(() => { if (hasInitialAmount || !id) return; let active = true; (async () => { try { setLoading(true); let found: any = null; if (user && user.id) { const res = await apiClient.get(`/orders/my-orders/${user.id}`); const raw = res && res.data ? (res.data.data !== undefined ? res.data.data : res.data) : []; const list = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.orders) ? raw.orders : []); found = list.find((o: any) => o && (o._id === id || o.id === id || o.orderNumber === id)) || null; } if (!found) { try { const byId = await apiClient.get(`/orders/${id}`); found = byId && byId.data ? (byId.data.data !== undefined ? byId.data.data : byId.data) : null; } catch (_) {} } if (active && found) { setOrder(found); } } catch (err) { console.error('Failed to fetch order details', err); } finally { if (active) setLoading(false); } })(); return () => { active = false; }; }, [id, user && user.id, hasInitialAmount]);
 
   const resolvedOrder =
     order?.mainOrder || order?.masterOrder || order?.order || order || {};
   const orderNumber =
     resolvedOrder.orderNumber || resolvedOrder._id || id || 'ORD-COMPLETED';
-  const totalAmount =
-    resolvedOrder.totalAmount ?? order?.totalAmount ?? 0;
+  const totalAmount = resolvedOrder.totalAmount ?? resolvedOrder.grandTotal ?? resolvedOrder.finalAmount ?? resolvedOrder.itemsSubtotal ?? resolvedOrder.subtotal ?? (order && order.totalAmount) ?? (order && order.grandTotal) ?? (order && order.amount) ?? 0;
   const paymentMethod =
     resolvedOrder.paymentMethod || order?.paymentMethod || 'COD';
   const shippingAddress =
