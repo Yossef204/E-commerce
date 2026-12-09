@@ -23,7 +23,11 @@ export const OrderSuccessPage: React.FC = () => {
 const initMain = initialStateOrder && (initialStateOrder.mainOrder || initialStateOrder.masterOrder || initialStateOrder.order || initialStateOrder);
 const initAmt = initMain ? (initMain.totalAmount !== undefined ? initMain.totalAmount : (initMain.grandTotal !== undefined ? initMain.grandTotal : (initMain.finalAmount !== undefined ? initMain.finalAmount : (initMain.itemsSubtotal !== undefined ? initMain.itemsSubtotal : initMain.subtotal)))) : undefined;
 const hasInitialAmount = initAmt !== undefined && initAmt !== null;
-const [order, setOrder] = useState<any>(initialStateOrder);
+const initialStateOrder = location.state && location.state.order ? location.state.order : null;
+const initMain = initialStateOrder && (initialStateOrder.mainOrder || initialStateOrder.masterOrder || initialStateOrder.order || initialStateOrder);
+const initAmt = initMain ? (initMain.totalAmount !== undefined ? initMain.totalAmount : (initMain.grandTotal !== undefined ? initMain.grandTotal : (initMain.finalAmount !== undefined ? initMain.finalAmount : (initMain.itemsSubtotal !== undefined ? initMain.itemsSubtotal : initMain.subtotal)))) : undefined;
+const hasInitialAmount = typeof initAmt === 'number' ? initAmt > 0 : Boolean(initAmt && Number(initAmt) > 0);
+const [order, setOrder] = useState<any>(hasInitialAmount ? initialStateOrder : null);
 const [loading, setLoading] = useState<boolean>(!hasInitialAmount);
 
   useEffect(() => { if (hasInitialAmount || !id) return; let active = true; (async () => { try { setLoading(true); let found: any = null; if (user && user.id) { const res = await apiClient.get(`/orders/my-orders/${user.id}`); const raw = res && res.data ? (res.data.data !== undefined ? res.data.data : res.data) : []; const list = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.orders) ? raw.orders : []); found = list.find((o: any) => o && (o._id === id || o.id === id || o.orderNumber === id)) || null; } if (!found) { try { const byId = await apiClient.get(`/orders/${id}`); found = byId && byId.data ? (byId.data.data !== undefined ? byId.data.data : byId.data) : null; } catch (_) {} } if (active && found) { setOrder(found); } } catch (err) { console.error('Failed to fetch order details', err); } finally { if (active) setLoading(false); } })(); return () => { active = false; }; }, [id, user && user.id, hasInitialAmount]);
