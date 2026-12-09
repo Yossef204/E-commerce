@@ -82,7 +82,7 @@ import { VerificationDocumentModule } from './modules/verification-document/veri
       useFactory: (dataloaderService: DataloaderService) => {
         const isProd = process.env.NODE_ENV === 'production';
         return {
-          autoSchemaFile: join(process.cwd(), 'src/schema.gql'),
+          autoSchemaFile: (process.env.VERCEL || process.env.NODE_ENV === 'production') ? true : join(process.cwd(), 'src/schema.gql'),
           playground: false,
           plugins: [
             isProd
