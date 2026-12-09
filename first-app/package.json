@@ -117,5 +117,8 @@
     "transformIgnorePatterns": [
       "node_modules/(?!(@nestjs/cache-manager|@nestjs/event-emitter|@nestjs/mapped-types|cache-manager)/)"
     ]
+  },
+  "overrides": {
+    "fontkit": "2.0.4"
   }
 }
