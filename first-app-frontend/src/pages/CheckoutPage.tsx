@@ -21,6 +21,7 @@ import { apiClient } from '../api/client';
 import { getImageUrl, handleImageError } from '../utils/imageHelper';
 import { CodVerificationModal } from '../components/checkout/CodVerificationModal';
 import { PaymobIframeModal } from '../components/payment/PaymobIframeModal';
+import type { CheckoutRequest } from '../types/order';
 
 export const CheckoutPage: React.FC = () => {
   const navigate = useNavigate();
@@ -48,6 +49,7 @@ export const CheckoutPage: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [orderSuccess, setOrderSuccess] = useState<any | null>(null);
+  const [checkoutMainOrder, setCheckoutMainOrder] = useState<any | null>(null);
   const [isCodModalOpen, setIsCodModalOpen] = useState(false);
   const [codModalData, setCodModalData] = useState<{
     orderId: string;
@@ -66,6 +68,10 @@ export const CheckoutPage: React.FC = () => {
   const handleWalletChange = (val: string) => {
     setWalletNumber(val.replace(/\D/g, '').slice(0, 11));
   };
+
+  useEffect(() => {
+    void useCartStore.getState().syncWithBackend();
+  }, []);
 
   useEffect(() => {
     // Load user profile to prefill phone and saved addresses
@@ -95,8 +101,11 @@ export const CheckoutPage: React.FC = () => {
   };
 
   const totalPrice = getTotalPrice();
-  const shippingFee = totalPrice >= 500 ? 0 : 50;
-  const finalTotal = totalPrice + shippingFee;
+  const itemsSubtotal = Number(checkoutMainOrder?.itemsSubtotal ?? totalPrice);
+  const shippingFee = Number(checkoutMainOrder?.shippingFee ?? (totalPrice >= 500 ? 0 : 50));
+  const discountAmount = Number(checkoutMainOrder?.discountAmount ?? 0);
+  const tax = Number(checkoutMainOrder?.tax ?? 0);
+  const finalTotal = Number(checkoutMainOrder?.totalAmount ?? (itemsSubtotal + shippingFee + tax - discountAmount));
   const vendorGroups = getItemsByVendor();
   const vendorIds = Object.keys(vendorGroups);
 
@@ -136,7 +145,7 @@ export const CheckoutPage: React.FC = () => {
     const fullAddress = `${city} - ${street}${notes ? ` (ملاحظات: ${notes})` : ''} - هاتف: ${phone}`;
     const idempotencyKey = `chk-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
 
-    const payload = {
+    const payload: CheckoutRequest = {
       items: items.map((i) => ({
         sku: i.variantSku,
         quantity: i.quantity,
@@ -146,7 +155,6 @@ export const CheckoutPage: React.FC = () => {
       idempotencyKey,
       couponCode: couponCode.trim() ? couponCode.trim().toUpperCase() : undefined,
       paymentMethod,
-      shippingFee,
       walletNumber: paymentMethod === 'WALLET' ? walletNumber.trim() : undefined,
       transferReference:
         paymentMethod === 'WALLET'
@@ -173,6 +181,7 @@ export const CheckoutPage: React.FC = () => {
       const data = res.data?.data || res.data;
 
       if (data?.requiresCodVerification) {
+        setCheckoutMainOrder(data.mainOrder || null);
         setCodModalData({
           orderId: data.orderId || data.mainOrder?._id,
           orderNumber: data.orderNumber || data.mainOrder?.orderNumber,
@@ -189,7 +198,8 @@ export const CheckoutPage: React.FC = () => {
         const orderId =
           confirmedOrder?._id || confirmedOrder?.id || data.orderId;
         const orderNumber = confirmedOrder?.orderNumber || orderId;
-        const finalAmount = confirmedOrder?.totalAmount || finalTotal;
+        const finalAmount = Number(confirmedOrder?.totalAmount ?? 0);
+        setCheckoutMainOrder(confirmedOrder);
 
         setPaymobModalData({
           orderId: orderNumber,
@@ -208,6 +218,7 @@ export const CheckoutPage: React.FC = () => {
       clearCart();
       const confirmedOrder =
         data.mainOrder || data.masterOrder || data.order || data;
+      setCheckoutMainOrder(confirmedOrder);
       const orderId =
         confirmedOrder?._id || confirmedOrder?.id || data.orderId;
       if (orderId) {
@@ -278,8 +289,7 @@ export const CheckoutPage: React.FC = () => {
       orderSuccess;
     const orderNumber =
       order.orderNumber || order._id || 'ORD-COMPLETED';
-    const totalAmount =
-      order.totalAmount ?? orderSuccess.totalAmount ?? finalTotal;
+    const totalAmount = Number(order.totalAmount ?? orderSuccess.totalAmount ?? 0);
     const payment = orderSuccess.payment || {};
 
     return (
@@ -326,7 +336,7 @@ export const CheckoutPage: React.FC = () => {
             </p>
             <p className="text-slate-600">
               <span className="font-bold text-slate-800">المبلغ الإجمالي: </span>
-              <span className="font-black text-blue-600">{Number(totalAmount).toFixed(2)} ج.م</span>
+              <span className="font-black text-blue-600">{totalAmount > 0 ? `${totalAmount.toFixed(2)} ج.م` : 'غير متاح'}</span>
             </p>
             {payment.transactionId && (
               <p className="text-slate-600 sm:col-span-2">
@@ -819,6 +829,11 @@ export const CheckoutPage: React.FC = () => {
             <h2 className="font-extrabold text-slate-900 text-lg border-b border-slate-100 pb-3">
               ملخص الحساب
             </h2>
+            <p className="text-xs text-slate-500">
+              {checkoutMainOrder
+                ? 'Server-confirmed order amounts'
+                : 'Pre-checkout estimate from cart prices; the server confirms final amounts.'}
+            </p>
 
             {/* Coupon Code Input */}
             <div className="space-y-2">
@@ -843,7 +858,19 @@ export const CheckoutPage: React.FC = () => {
               <div className="flex justify-between text-slate-600">
                 <span>إجمالي المنتجات ({items.length})</span>
                 <span className="font-bold text-slate-900">
-                  {totalPrice.toFixed(2)} ج.م
+                  {itemsSubtotal.toFixed(2)} ج.م
+                </span>
+              </div>
+              <div className="flex justify-between text-slate-600">
+                <span>الخصم</span>
+                <span className="font-bold text-emerald-600">
+                  {discountAmount.toFixed(2)} ج.م
+                </span>
+              </div>
+              <div className="flex justify-between text-slate-600">
+                <span>ضريبة</span>
+                <span className="font-bold text-slate-900">
+                  {tax.toFixed(2)} ج.م
                 </span>
               </div>
               <div className="flex justify-between text-slate-600">

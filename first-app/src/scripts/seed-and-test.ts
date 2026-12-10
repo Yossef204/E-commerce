@@ -182,6 +182,7 @@ async function bootstrap() {
       items: [{ sku, quantity: 2 }],
       shippingAddress: '742 Evergreen Terrace, Springfield',
       idempotencyKey: `SEED-CHECKOUT-${Date.now()}`,
+      paymentMethod: 'COD',
     });
 
     const updatedInvAfterReservation = await inventoryRepo.getOne({ sku });

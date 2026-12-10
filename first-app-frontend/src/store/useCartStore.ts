@@ -238,7 +238,7 @@ export const useCartStore = create<CartStore>()((set, get) => ({
 
   getTotalPrice: () => {
     return get().items.reduce((acc, item) => {
-      if (item.isAvailable === false || !item.isVerified) return acc;
+      if (item.isAvailable === false) return acc;
       return acc + (Number(item.price) || 0) * item.quantity;
     }, 0);
   },
