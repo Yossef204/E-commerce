@@ -825,7 +825,9 @@ export class OrderService {
       return;
     }
 
-    try { await Promise.race([
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
       this.mailService.send({
         to,
         subject: `رمز تأكيد طلب الدفع عند الاستلام #${orderNumber}`,
@@ -851,11 +853,17 @@ export class OrderService {
           </div>
         `,
       }),
-      new Promise((_, reject) =>
-        setTimeout(() => reject(new Error('Email sending timed out (15s limit)')), 15000),
-      ),
-      ]); } catch (err: any) {
+        new Promise((_, reject) => {
+          timeout = setTimeout(
+            () => reject(new Error('Email sending timed out (15s limit)')),
+            15000,
+          );
+        }),
+      ]);
+    } catch (err: any) {
       this.logger.warn(`[COD Mail] Error sending email to ${to}: ${err.message}`);
+    } finally {
+      if (timeout) clearTimeout(timeout);
     }
   }
 
@@ -2326,12 +2334,17 @@ export class OrderService {
     const entityOrders = await this.entityOrderRepo.getAll({
       mainOrderId: mainOrder._id,
     });
+    const mainOrderData = {
+      ...(mainOrder.toObject ? mainOrder.toObject() : mainOrder),
+      entityOrders,
+    };
 
     return {
       success: true,
+      mainOrder: mainOrderData,
+      entityOrders,
       data: {
-        ...(mainOrder.toObject ? mainOrder.toObject() : mainOrder),
-        entityOrders,
+        ...mainOrderData,
       },
     };
   }
@@ -2572,12 +2585,19 @@ export class OrderService {
         mainOrder.status === MainOrderStatusEnum.PAID ||
         mainOrder.status === MainOrderStatusEnum.COMPLETED
       ) {
+        const entityOrders = await this.entityOrderRepo.getAll({ mainOrderId: mainOrder._id });
+        const mainOrderData = {
+          ...(mainOrder.toObject ? mainOrder.toObject() : mainOrder),
+          entityOrders,
+        };
         return {
           success: true,
           message: 'تم تأكيد الطلب مسبقاً بنجاح',
           orderId: mainOrder._id.toString(),
           orderNumber: mainOrder.orderNumber,
           status: mainOrder.status,
+          mainOrder: mainOrderData,
+          entityOrders,
         };
       }
       throw new BadRequestException('الطلب ليس في حالة انتظار التحقق من الدفع عند الاستلام');
@@ -2925,6 +2945,13 @@ export class OrderService {
       const entityOrders = await this.entityOrderRepo.getAll({
         mainOrderId: mainOrder._id,
       });
+      const confirmedMainOrder = await this.mainOrderRepo.getOne({ _id: mainOrder._id });
+      const confirmedMainOrderData = {
+        ...(confirmedMainOrder?.toObject
+          ? confirmedMainOrder.toObject()
+          : confirmedMainOrder || mainOrder),
+        entityOrders,
+      };
 
       // Emit events to notify sellers and platform
       const sellerEntityIds = entityOrders.map((eo) =>
@@ -2974,6 +3001,8 @@ export class OrderService {
         orderId: mainOrder._id.toString(),
         orderNumber: mainOrder.orderNumber,
         status: MainOrderStatusEnum.CONFIRMED,
+        mainOrder: confirmedMainOrderData,
+        entityOrders,
       };
     } finally {
       // 5. Release Lock strictly via token verification Lua script (never deletes another worker's lock)

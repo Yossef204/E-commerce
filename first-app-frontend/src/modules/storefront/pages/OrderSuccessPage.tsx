@@ -19,20 +19,61 @@ export const OrderSuccessPage: React.FC = () => {
   const location = useLocation();
   const user = useAuthStore((state) => state.user);
 
-  const initialStateOrder = location.state && location.state.order ? location.state.order : null;
-const initMain = initialStateOrder && (initialStateOrder.mainOrder || initialStateOrder.masterOrder || initialStateOrder.order || initialStateOrder);
-const initAmt = initMain ? (initMain.totalAmount !== undefined ? initMain.totalAmount : (initMain.grandTotal !== undefined ? initMain.grandTotal : (initMain.finalAmount !== undefined ? initMain.finalAmount : (initMain.itemsSubtotal !== undefined ? initMain.itemsSubtotal : initMain.subtotal)))) : undefined;
-const hasInitialAmount = initAmt !== undefined && initAmt !== null;
-const [order, setOrder] = useState<any>(hasInitialAmount ? initialStateOrder : null);
-const [loading, setLoading] = useState<boolean>(!hasInitialAmount);
+  const initialStateOrder = location.state?.order ?? null;
+  const initialMainOrder = initialStateOrder?.mainOrder || initialStateOrder?.masterOrder || initialStateOrder?.order || initialStateOrder;
+  const initialTotal = Number(initialMainOrder?.totalAmount ?? 0);
+  const hasAuthoritativeInitialOrder = initialTotal > 0 &&
+    initialMainOrder?.itemsSubtotal != null &&
+    initialMainOrder?.shippingFee != null &&
+    initialMainOrder?.discountAmount != null &&
+    initialMainOrder?.tax != null;
+  const [order, setOrder] = useState<any>(hasAuthoritativeInitialOrder ? initialMainOrder : null);
+  const [loading, setLoading] = useState<boolean>(!hasAuthoritativeInitialOrder);
 
-  useEffect(() => { if (hasInitialAmount || !id) return; let active = true; (async () => { try { setLoading(true); let found: any = null; if (user && user.id) { const res = await apiClient.get(`/orders/my-orders/${user.id}`); const raw = res && res.data ? (res.data.data !== undefined ? res.data.data : res.data) : []; const list = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.orders) ? raw.orders : []); found = list.find((o: any) => o && (o._id === id || o.id === id || o.orderNumber === id)) || null; } if (!found) { try { const byId = await apiClient.get(`/orders/${id}`); found = byId && byId.data ? (byId.data.data !== undefined ? byId.data.data : byId.data) : null; } catch (_) {} } if (active && found) { setOrder(found); } } catch (err) { console.error('Failed to fetch order details', err); } finally { if (active) setLoading(false); } })(); return () => { active = false; }; }, [id, user && user.id, hasInitialAmount]);
+  useEffect(() => {
+    if (hasAuthoritativeInitialOrder || !id) return;
+    let active = true;
+    const fetchOrder = async () => {
+      setLoading(true);
+      try {
+        let fetchedOrder: any = null;
+        try {
+          const response = await apiClient.get(`/orders/${id}`);
+          const payload = response?.data?.mainOrder ?? response?.data?.data ?? response?.data;
+          fetchedOrder = payload?.mainOrder ?? payload;
+        } catch (error) {
+          console.error('Failed to fetch order by ID', error);
+        }
+        const hasCompleteFinancials = (candidate: any) => candidate?.totalAmount > 0 &&
+          candidate?.itemsSubtotal != null && candidate?.shippingFee != null &&
+          candidate?.discountAmount != null && candidate?.tax != null;
+        if (!hasCompleteFinancials(fetchedOrder) && user?.id) {
+          try {
+          const response = await apiClient.get(`/orders/my-orders/${user.id}`);
+          const payload = response?.data?.data ?? response?.data;
+          const list = Array.isArray(payload) ? payload : payload?.orders ?? [];
+          fetchedOrder = list.find((entry: any) => entry?._id === id || entry?.id === id);
+          } catch (listError) {
+            console.error('Failed to fetch order details', listError);
+          }
+        }
+        if (active && hasCompleteFinancials(fetchedOrder)) setOrder(fetchedOrder);
+      } finally {
+        if (active) setLoading(false);
+      }
+    };
+    void fetchOrder();
+    return () => { active = false; };
+  }, [id, user?.id, hasAuthoritativeInitialOrder]);
 
-  const resolvedOrder =
-    order?.mainOrder || order?.masterOrder || order?.order || order || {};
+  const resolvedOrder = order || {};
   const orderNumber =
     resolvedOrder.orderNumber || resolvedOrder._id || id || 'ORD-COMPLETED';
-  const totalAmount = resolvedOrder.totalAmount ?? resolvedOrder.grandTotal ?? resolvedOrder.finalAmount ?? resolvedOrder.itemsSubtotal ?? resolvedOrder.subtotal ?? (order && order.totalAmount) ?? (order && order.grandTotal) ?? (order && order.amount) ?? 0;
+  const totalAmount = Number(resolvedOrder.totalAmount ?? 0);
+  const itemsSubtotal = Number(resolvedOrder.itemsSubtotal ?? 0);
+  const shippingFee = Number(resolvedOrder.shippingFee ?? 0);
+  const discountAmount = Number(resolvedOrder.discountAmount ?? 0);
+  const tax = Number(resolvedOrder.tax ?? 0);
   const paymentMethod =
     resolvedOrder.paymentMethod || order?.paymentMethod || 'COD';
   const shippingAddress =
@@ -43,6 +84,17 @@ const [loading, setLoading] = useState<boolean>(!hasInitialAmount);
       <div className="min-h-[60vh] flex flex-col items-center justify-center p-8 text-center" dir="rtl">
         <Loader2 className="w-10 h-10 animate-spin text-blue-600 mb-4" />
         <p className="text-sm font-bold text-slate-600">جاري تحميل تفاصيل الطلب المؤكد...</p>
+      </div>
+    );
+  }
+
+  if (!order) {
+    return (
+      <div className="min-h-[60vh] flex flex-col items-center justify-center gap-4 p-8 text-center" dir="rtl">
+        <p className="font-bold text-slate-700">Order details are unavailable right now.</p>
+        <Link to="/my-orders" className="rounded-xl bg-blue-600 px-5 py-3 font-bold text-white">
+          View my orders
+        </Link>
       </div>
     );
   }
@@ -108,8 +160,24 @@ const [loading, setLoading] = useState<boolean>(!hasInitialAmount);
                 <div className="flex justify-between items-center text-slate-600">
                   <span>إجمالي المبلغ المطلوب:</span>
                   <span className="font-black text-blue-600 text-sm">
-                    {Number(totalAmount).toFixed(2)} ج.م
+                    {totalAmount > 0 ? totalAmount.toFixed(2) : '—'} ج.م
                   </span>
+                </div>
+                <div className="flex justify-between items-center text-slate-600">
+                  <span>Items subtotal:</span>
+                  <span className="font-bold">{itemsSubtotal.toFixed(2)} ج.م</span>
+                </div>
+                <div className="flex justify-between items-center text-slate-600">
+                  <span>Shipping:</span>
+                  <span className="font-bold">{shippingFee.toFixed(2)} ج.م</span>
+                </div>
+                <div className="flex justify-between items-center text-slate-600">
+                  <span>Discount:</span>
+                  <span className="font-bold">{discountAmount.toFixed(2)} ج.م</span>
+                </div>
+                <div className="flex justify-between items-center text-slate-600">
+                  <span>Tax:</span>
+                  <span className="font-bold">{tax.toFixed(2)} ج.م</span>
                 </div>
               </div>
             </div>

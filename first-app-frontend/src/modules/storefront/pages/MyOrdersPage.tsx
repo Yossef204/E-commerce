@@ -50,6 +50,11 @@ interface EntityOrder {
 interface CustomerOrder {
   _id: string;
   orderNumber?: string;
+  paymentMethod?: string;
+  itemsSubtotal?: number;
+  shippingFee?: number;
+  discountAmount?: number;
+  tax?: number;
   totalPrice?: number;
   totalAmount?: number;
   status?: string;

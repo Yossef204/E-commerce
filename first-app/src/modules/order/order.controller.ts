@@ -40,7 +40,7 @@ import { Auditable } from '../../common/decorators/auditable.decorator';
 import { AuditActionEnum } from '../../common/enums/audit-action.enum';
 
 @ApiTags('Orders')
-@UsePipes(new ValidationPipe({ whitelist: true, transform: true }))
+@UsePipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }))
 @Controller(['orders', 'api/orders'])
 export class OrderController {
   constructor(
