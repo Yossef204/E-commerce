@@ -2,9 +2,6 @@ import { create } from 'zustand';
 import type { CartItem, CartStore } from '../types/cart';
 import { customerApi } from '../api/customer';
 
-/**
- * استخراج معرف المستخدم الحالي من التخزين المحلي لجلسة المصادقة
- */
 export const getStoredUserId = (): string | null => {
   try {
     const rawAuth = localStorage.getItem('auth-storage');
@@ -21,11 +18,6 @@ export const getStoredUserId = (): string | null => {
   }
 };
 
-/**
- * تحديد مفتاح التخزين الخاص بالسلة:
- * cart_storage_${userId} للمستخدم المسجل
- * cart_storage_guest للزائر
- */
 export const getCartStorageKey = (userId?: string | null): string => {
   const uid = userId !== undefined ? userId : getStoredUserId();
   return uid ? `cart_storage_${uid}` : 'cart_storage_guest';
@@ -40,7 +32,6 @@ const loadCartFromStorage = (key: string): CartItem[] => {
     if (Array.isArray(parsed)) rawItems = parsed;
     else if (Array.isArray(parsed?.items)) rawItems = parsed.items;
     else if (Array.isArray(parsed?.state?.items)) rawItems = parsed.state.items;
-    // Initial local items must always start unverified until backend confirmation
     return rawItems.map((item) => ({
       ...item,
       isVerified: false,
@@ -58,6 +49,25 @@ const saveCartToStorage = (key: string, items: CartItem[]) => {
   }
 };
 
+const mapBackendItems = (backendItems: any[]): CartItem[] => {
+  return backendItems.map((bi: any) => {
+    const pid = (bi.productId?._id || bi.productId || '').toString();
+    return {
+      productId: pid,
+      variantSku: bi.variantSku,
+      quantity: Number(bi.quantity) || 1,
+      title: bi.title || bi.productId?.title || '',
+      price: Number(bi.price ?? bi.unitPrice ?? 0),
+      sellingEntityId: (bi.sellingEntityId?._id || bi.sellingEntityId || 'platform').toString(),
+      image: bi.image || '',
+      vendorName: bi.vendorName || '',
+      isAvailable: bi.isAvailable !== false,
+      unavailableReason: bi.unavailableReason || null,
+      isVerified: true,
+    };
+  });
+};
+
 let activeUserId: string | null = getStoredUserId();
 const initialKey = getCartStorageKey(activeUserId);
 const initialItems = loadCartFromStorage(initialKey);
@@ -68,6 +78,9 @@ export const useCartStore = create<CartStore>()((set, get) => ({
   syncError: null,
 
   addToCart: (newItem: CartItem) => {
+    const uid = getStoredUserId();
+    activeUserId = uid;
+
     set((state) => {
       const existingIndex = state.items.findIndex(
         (i) =>
@@ -99,21 +112,52 @@ export const useCartStore = create<CartStore>()((set, get) => ({
         ];
       }
 
-      const key = getCartStorageKey(activeUserId);
+      const key = getCartStorageKey(uid);
       saveCartToStorage(key, updatedItems);
       return { items: updatedItems };
     });
+
+    if (uid) {
+      customerApi
+        .addToCart({
+          productId: newItem.productId,
+          variantSku: newItem.variantSku,
+          quantity: newItem.quantity || 1,
+          title: newItem.title,
+          price: Number(newItem.price) || 0,
+          sellingEntityId: newItem.sellingEntityId,
+          image: newItem.image,
+          vendorName: newItem.vendorName,
+        })
+        .then((res) => {
+          const backendItems = res?.data?.data?.items;
+          if (Array.isArray(backendItems)) {
+            get().setCartItems(mapBackendItems(backendItems));
+            set({ syncError: null });
+          } else {
+            void get().syncWithBackend();
+          }
+        })
+        .catch(() => {
+          void get().syncWithBackend();
+        });
+    }
   },
 
   removeFromCart: (productId: string, variantSku: string) => {
+    const uid = getStoredUserId();
     set((state) => {
       const updatedItems = state.items.filter(
         (i) => !(i.productId === productId && i.variantSku === variantSku),
       );
-      const key = getCartStorageKey(activeUserId);
+      const key = getCartStorageKey(uid);
       saveCartToStorage(key, updatedItems);
       return { items: updatedItems };
     });
+
+    if (uid) {
+      customerApi.removeCartItem(productId, variantSku).catch(() => {});
+    }
   },
 
   updateQuantity: (
@@ -124,8 +168,7 @@ export const useCartStore = create<CartStore>()((set, get) => ({
     const item = get().items.find(
       (i) => i.productId === productId && i.variantSku === variantSku,
     );
-    // منع تعديل كمية المنتجات غير المتوفرة أو غير المؤكدة
-    if (item && (item.isAvailable === false || !item.isVerified)) {
+    if (item && item.isAvailable === false) {
       return;
     }
 
@@ -134,66 +177,84 @@ export const useCartStore = create<CartStore>()((set, get) => ({
       return;
     }
 
+    const uid = getStoredUserId();
     set((state) => {
       const updatedItems = state.items.map((i) =>
         i.productId === productId && i.variantSku === variantSku
           ? { ...i, quantity }
           : i,
       );
-      const key = getCartStorageKey(activeUserId);
+      const key = getCartStorageKey(uid);
       saveCartToStorage(key, updatedItems);
       return { items: updatedItems };
     });
+
+    if (uid) {
+      customerApi
+        .updateCartItem({ productId, variantSku, quantity })
+        .then((res) => {
+          const backendItems = res?.data?.data?.items;
+          if (Array.isArray(backendItems)) {
+            get().setCartItems(mapBackendItems(backendItems));
+          }
+        })
+        .catch(() => {});
+    }
   },
 
   setCartItems: (items: CartItem[]) => {
-    const key = getCartStorageKey(activeUserId);
+    const uid = getStoredUserId();
+    activeUserId = uid;
+    const key = getCartStorageKey(uid);
     saveCartToStorage(key, items);
     set({ items });
   },
 
   syncWithBackend: async () => {
-    if (get().isSyncing) return;
+    const uid = getStoredUserId();
+    if (!uid || get().isSyncing) return;
     set({ isSyncing: true, syncError: null });
 
     try {
       const res = await customerApi.getCart();
-      const backendItems = res?.data?.data?.items;
-      if (Array.isArray(backendItems)) {
-        const currentItems = get().items;
-        const updated = currentItems.map((localItem) => {
-          const match = backendItems.find(
-            (bi: any) =>
-              (bi.productId?._id || bi.productId)?.toString() ===
-                localItem.productId && bi.variantSku === localItem.variantSku,
-          );
-          if (match) {
-            return {
-              ...localItem,
-              isAvailable: match.isAvailable !== false,
-              unavailableReason: match.unavailableReason || null,
-              isVerified: true,
-              price:
-                match.price !== undefined ? match.price : localItem.price,
-            };
-          }
-          // Item exists locally but is omitted from backend response:
-          // Do not delete, do not assume available, mark as unverified.
-          return {
-            ...localItem,
-            isAvailable: false,
-            isVerified: false,
-            unavailableReason:
-              'المنتج غير موجود في سلة حسابك أو بانتظار التحقق',
-          };
-        });
+      let backendItems = res?.data?.data?.items;
+      const currentItems = get().items;
 
-        get().setCartItems(updated);
+      if (Array.isArray(backendItems)) {
+        const missingOnServer = currentItems.filter(
+          (localItem) =>
+            !backendItems.some(
+              (bi: any) =>
+                (bi.productId?._id || bi.productId)?.toString() ===
+                  localItem.productId && bi.variantSku === localItem.variantSku,
+            ),
+        );
+
+        if (missingOnServer.length > 0) {
+          for (const item of missingOnServer) {
+            try {
+              const addRes = await customerApi.addToCart({
+                productId: item.productId,
+                variantSku: item.variantSku,
+                quantity: item.quantity || 1,
+                title: item.title,
+                price: Number(item.price) || 0,
+                sellingEntityId: item.sellingEntityId,
+                image: item.image,
+                vendorName: item.vendorName,
+              });
+              if (Array.isArray(addRes?.data?.data?.items)) {
+                backendItems = addRes.data.data.items;
+              }
+            } catch {}
+          }
+        }
+
+        get().setCartItems(mapBackendItems(backendItems));
       }
       set({ syncError: null });
     } catch (err) {
       console.error('فشل مزامنة السلة مع الخادم:', err);
-      // Preserve cart items, do not clear or trust stale availability
       set({
         syncError: 'تعذر التحقق من توفر المنتجات مع الخادم',
       });
@@ -202,20 +263,17 @@ export const useCartStore = create<CartStore>()((set, get) => ({
     }
   },
 
-  /**
-   * تفريغ السلة ومسح مفتاحها من التخزين المحلي
-   */
   clearCart: () => {
-    const key = getCartStorageKey(activeUserId);
+    const uid = getStoredUserId();
+    const key = getCartStorageKey(uid);
     localStorage.removeItem(key);
     localStorage.removeItem('cart-storage');
     set({ items: [], syncError: null });
+    if (uid) {
+      customerApi.clearCart().catch(() => {});
+    }
   },
 
-  /**
-   * إعادة تعيين السلة لحالتها الافتراضية الفارغة عند تسجيل الخروج
-   * ومسح أي مفاتيح متعلقة من localStorage
-   */
   resetCart: () => {
     const key = getCartStorageKey(activeUserId);
     localStorage.removeItem(key);
@@ -225,15 +283,15 @@ export const useCartStore = create<CartStore>()((set, get) => ({
     set({ items: [], isSyncing: false, syncError: null });
   },
 
-  /**
-   * تهيئة السلة الخاصة بالمستخدم فور تسجيل الدخول أو التبديل
-   */
   initUserCart: (newUserId?: string | null) => {
     const uid = newUserId !== undefined ? newUserId : getStoredUserId();
     activeUserId = uid;
     const key = getCartStorageKey(uid);
     const loadedItems = loadCartFromStorage(key);
     set({ items: loadedItems, isSyncing: false, syncError: null });
+    if (uid) {
+      void get().syncWithBackend();
+    }
   },
 
   getTotalPrice: () => {
@@ -245,7 +303,7 @@ export const useCartStore = create<CartStore>()((set, get) => ({
 
   getTotalItems: () => {
     return get().items.reduce((acc, item) => {
-      if (item.isAvailable === false || !item.isVerified) return acc;
+      if (item.isAvailable === false) return acc;
       return acc + item.quantity;
     }, 0);
   },
