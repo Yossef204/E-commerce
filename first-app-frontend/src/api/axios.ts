@@ -56,3 +56,23 @@ apiClient.interceptors.request.use(
   },
   (error) => Promise.reject(error),
 );
+
+// Interceptor للتعامل التلقائي مع انتهاء صلاحية الجلسة (401)
+apiClient.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    if (
+      error?.response?.status === 401 &&
+      typeof window !== 'undefined' &&
+      !window.location.pathname.includes('/login') &&
+      !error?.config?.url?.includes('/auth/login')
+    ) {
+      localStorage.removeItem('auth-storage');
+      localStorage.removeItem('token');
+      localStorage.removeItem('accessToken');
+      localStorage.removeItem('access_token');
+      window.location.href = '/login';
+    }
+    return Promise.reject(error);
+  },
+);
