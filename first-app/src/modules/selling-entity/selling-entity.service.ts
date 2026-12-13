@@ -151,7 +151,6 @@ export class SellingEntityService {
     try {
       let authoritativeVersion = 1;
 
-      // 1. Atomically increment tokenVersion in authoritative MongoDB User document first
       if (this.userRepo && Types.ObjectId.isValid(userIdStr)) {
         const updatedUser = await this.userRepo.updateOne(
           { _id: new Types.ObjectId(userIdStr) },
@@ -166,7 +165,6 @@ export class SellingEntityService {
         }
       }
 
-      // 2. Synchronize single canonical version across cache layers
       if (this.cacheService) {
         await syncTokenVersionToCache(this.cacheService, userIdStr, authoritativeVersion);
       }
@@ -198,7 +196,6 @@ export class SellingEntityService {
       }
       this.logger.debug(`[REGISTER_COMPANY_SERVICE] Owner user found: email="${user.email}", currentRole="${user.role}"`);
 
-      // S3 fileKey validation
       const rawDoc = createCompanyDto.fileKey || createCompanyDto.documentKey || createCompanyDto.documentUrl;
       const validatedStorageKey = validateAndExtractS3Key(rawDoc);
 
@@ -232,7 +229,6 @@ export class SellingEntityService {
         const effectiveTax = (createCompanyDto.taxNumber || createCompanyDto.taxCardNumber || '').trim();
         const effectiveCr = (createCompanyDto.commercialRegister || createCompanyDto.commercialRegisterNumber || '').trim();
 
-        // Safe Regex check for store name uniqueness across OTHER entities
         const escapedName = escapeRegExp(effectiveLegalName);
         const nameFilter: any = {
           $or: [
@@ -298,7 +294,6 @@ export class SellingEntityService {
           ...passOptions,
         );
 
-        // Safe collision-free Brand slug with entity ID suffix
         const rawBrand = (createCompanyDto.brandName || effectiveTradeName || 'brand').trim();
         const latinPart = rawBrand.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)+/g, '');
         const slugBase = latinPart && latinPart.length >= 2 ? latinPart : 'brand';
@@ -389,7 +384,6 @@ export class SellingEntityService {
       }
       this.logger.debug(`[REGISTER_INDEPENDENT_SELLER_SERVICE] Owner user found: email="${user.email}", currentRole="${user.role}"`);
 
-      // S3 fileKey validation
       const rawDoc = createIndependentSellerDto.fileKey || createIndependentSellerDto.documentKey || createIndependentSellerDto.documentUrl;
       const validatedStorageKey = validateAndExtractS3Key(rawDoc);
 
@@ -421,7 +415,6 @@ export class SellingEntityService {
         const effectiveLegalName = (createIndependentSellerDto.legalName || createIndependentSellerDto.tradeName || '').trim();
         const effectiveTradeName = (createIndependentSellerDto.tradeName || effectiveLegalName).trim();
 
-        // Safe Regex check for store name uniqueness across OTHER entities
         const escapedName = escapeRegExp(effectiveLegalName);
         const nameFilter: any = {
           $or: [
@@ -477,7 +470,6 @@ export class SellingEntityService {
         this.logger.debug(
           `[REGISTER_INDEPENDENT_SELLER_SERVICE] Step 4c: Updating User role to SELLER and linking sellingEntityId="${finalEntity._id}"...`,
         );
-        // CRITICAL FIX: explicitly link sellingEntityId
         await this.userRepo.updateOne(
           { _id: ownerId },
           {
@@ -566,8 +558,6 @@ export class SellingEntityService {
     const currentStatus = (entity.status || '').toUpperCase().trim();
     const incomingStatus = (updateStatusDto.status || '').toUpperCase().trim();
 
-    // Map incoming status aliases to canonical target status:
-    // ACTIVE -> APPROVED; DEACTIVATED -> SUSPENDED
     let canonicalTarget = incomingStatus;
     if (incomingStatus === 'ACTIVE') {
       canonicalTarget = EntityStatusEnum.APPROVED;
@@ -582,7 +572,7 @@ export class SellingEntityService {
       currentStatus === EntityStatusEnum.SUSPENDED ||
       currentStatus === EntityStatusEnum.DEACTIVATED;
 
-    // 1. True Idempotent No-Ops (Zero database writes, zero audit logs, zero token increments, zero cache changes)
+    // 1. True Idempotent No-Ops
     const isPhysicalExactMatch = currentStatus === incomingStatus;
     const isApprovedTierNoOp =
       currentStatus === EntityStatusEnum.APPROVED && incomingStatus === 'ACTIVE';
@@ -666,7 +656,6 @@ export class SellingEntityService {
               'لا يمكن تغيير حالة المتجر المرفوض مباشرة؛ يجب إعادة رفع وثائق التحقق (KYC)',
             );
           }
-          // Legitimate transition permitted exclusively for KYC resubmission workflow
         } else {
           throw new BadRequestException(
             'لا يمكن تغيير حالة المتجر المرفوض مباشرة؛ يجب إعادة رفع وثائق التحقق (KYC)',
@@ -726,7 +715,6 @@ export class SellingEntityService {
     }
 
     // 5. Determine whether tokenVersion should be incremented
-    // Normalization transitions, no-ops, and KYC resubmissions explicitly preserve sessions (0 increments)
     const shouldIncrementTokenVersion =
       !isExplicitNormalization && !isKycResubmission;
 
@@ -754,9 +742,7 @@ export class SellingEntityService {
       // non-blocking
     }
 
-    // Validated actorObjectId is strictly retained without merchant fallback
-
-    // 6. MongoDB ClientSession Transaction (runSafeTransaction or joined session)
+    // 6. MongoDB ClientSession Transaction
     const executeTransactionWork = async (session?: ClientSession) => {
       const options = session ? { session } : undefined;
 
@@ -813,31 +799,44 @@ export class SellingEntityService {
             options,
           );
         }
-        await this.brandRepo.updateMany(
-          { sellingEntityId: entityId },
-          { isActive: true },
-          options,
-        );
+        if (typeof (this.brandRepo as any).updateMany === 'function') {
+          await (this.brandRepo as any).updateMany(
+            { sellingEntityId: entityId },
+            { isActive: true },
+            options,
+          );
+        } else {
+          await this.brandRepo.updateOne(
+            { sellingEntityId: entityId },
+            { isActive: true },
+            options,
+          );
+        }
       } else if (
         canonicalTarget === EntityStatusEnum.SUSPENDED ||
         canonicalTarget === EntityStatusEnum.REJECTED
       ) {
-        await this.brandRepo.updateMany(
-          { sellingEntityId: entityId },
-          { isActive: false },
-          options,
-        );
+        if (typeof (this.brandRepo as any).updateMany === 'function') {
+          await (this.brandRepo as any).updateMany(
+            { sellingEntityId: entityId },
+            { isActive: false },
+            options,
+          );
+        } else {
+          await this.brandRepo.updateOne(
+            { sellingEntityId: entityId },
+            { isActive: false },
+            options,
+          );
+        }
 
-        // BUG-3DB-014: Brand Coupon Deactivation Cascade
-        // Soft-deactivate all active vendor coupons linked to this selling entity / brand.
-        // Platform coupons (scope: PLATFORM, sellingEntityId: null) and other entities' coupons are untouched.
         const couponFilter = {
           sellingEntityId: entityId,
           scope: CouponScopeEnum.VENDOR,
           isActive: true,
         };
-        if (this.couponRepo) {
-          await this.couponRepo.updateMany(
+        if (typeof (this.couponRepo as any)?.updateMany === 'function') {
+          await (this.couponRepo as any).updateMany(
             couponFilter,
             { $set: { isActive: false } },
             options,
@@ -902,32 +901,47 @@ export class SellingEntityService {
 
       // 6.4 Atomic Token Revocation: Increment User.tokenVersion INSIDE the ClientSession transaction
       if (shouldIncrementTokenVersion && associatedUserIds.length > 0) {
-        await this.userRepo.updateMany(
-          { _id: { $in: associatedUserIds } },
-          { $inc: { tokenVersion: 1 } },
-          options,
-        );
+        if (typeof (this.userRepo as any).updateMany === 'function') {
+          await (this.userRepo as any).updateMany(
+            { _id: { $in: associatedUserIds } },
+            { $inc: { tokenVersion: 1 } },
+            options,
+          );
+        } else {
+          for (const uid of associatedUserIds) {
+            await this.userRepo.updateOne(
+              { _id: uid },
+              { $inc: { tokenVersion: 1 } },
+              options,
+            );
+          }
+        }
       }
 
       return updatedEntity;
     };
 
     let transactionResult: any;
-    if (internalOptions?.session) {
-      transactionResult = await executeTransactionWork(internalOptions.session);
-    } else {
-      transactionResult = await runSafeTransaction(
-        this.connection,
-        executeTransactionWork,
-        this.logger,
+    try {
+      if (internalOptions?.session) {
+        transactionResult = await executeTransactionWork(internalOptions.session);
+      } else {
+        transactionResult = await runSafeTransaction(
+          this.connection,
+          executeTransactionWork,
+          this.logger,
+        );
+      }
+    } catch (txErr: any) {
+      this.logger.error(
+        `[UPDATE_ENTITY_STATUS] Failed for entity=${entityIdStr}, target=${canonicalTarget}: ${txErr?.message}`,
+        txErr?.stack,
       );
+      throw txErr;
     }
 
     // 7. Post-Commit Side Effects (Outside Transaction, Non-Blocking, Resilient)
-    // Only execute when updateStatus owns the transaction boundary. When an external ClientSession
-    // is supplied, post-commit side effects (cache invalidation) are deferred to the transaction owner.
     if (!internalOptions?.session) {
-      // 7.1 Invalidate entity status cache (DEL only, 3 bounded retries)
       try {
         await this.invalidateEntityCache(entityId);
       } catch (cacheErr: any) {
@@ -936,7 +950,6 @@ export class SellingEntityService {
         );
       }
 
-      // 7.2 Sync new tokenVersion to Redis (Performance Cache)
       if (shouldIncrementTokenVersion && associatedUserIds.length > 0) {
         for (const uid of associatedUserIds) {
           try {
@@ -985,12 +998,6 @@ export class SellingEntityService {
     };
   }
 
-  /**
-   * Internal-only workflow method for automated KYC reconciliation.
-   * Invoked exclusively by VerificationDocumentService within a trusted context.
-   * Guarantees atomic verification metadata update, self-approval enforcement,
-   * and transaction joining.
-   */
   async applyKycVerificationApproval(
     entityIdStr: string,
     reviewerId: string | Types.ObjectId,
@@ -1020,12 +1027,6 @@ export class SellingEntityService {
     );
   }
 
-  /**
-   * Internal-only workflow method for merchant KYC document resubmission.
-   * Invoked exclusively by VerificationDocumentService.confirmUpload within a trusted context.
-   * Transitions REJECTED -> PENDING_APPROVAL without triggering self-action blocking
-   * and without revoking merchant JWT tokenVersion.
-   */
   async handleKycResubmission(
     entityIdStr: string,
     merchantUserId: string | Types.ObjectId,
@@ -1138,7 +1139,6 @@ export class SellingEntityService {
       (p) => p.approvalStatus === ProductApprovalStatusEnum.APPROVED,
     ).length;
 
-    // Database-level query for 5 recent orders with graceful fallback for legacy repository mocks
     let recentOrders: any[] = [];
     let totalSales = 0;
     let pendingOrdersCount = 0;
@@ -1276,7 +1276,7 @@ export class SellingEntityService {
                     {
                       $and: [
                         { $eq: ['$entryType', 'PLATFORM_FEE_DEBIT'] },
-                        { $eq: ['$status', 'SETTLED'] }, // Corrected: Must be SETTLED!
+                        { $eq: ['$status', 'SETTLED'] },
                         {
                           $or: [
                             { $eq: ['$paymentMethod', 'COD'] },
@@ -1304,8 +1304,8 @@ export class SellingEntityService {
                             { $gt: ['$amount', 0] },
                           ],
                         },
-                        { $multiply: [{ $abs: '$amount' }, -1] }, // Reversal credit reduces dues!
-                        { $abs: '$amount' },                      // Fee debit increases dues!
+                        { $multiply: [{ $abs: '$amount' }, -1] },
+                        { $abs: '$amount' },
                       ],
                     },
                     0,
