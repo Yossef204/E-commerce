@@ -120,7 +120,7 @@ AuditLogSchema.index({ tenantScope: 1, sellingEntityId: 1, createdAt: -1 });
 AuditLogSchema.index({ actorId: 1, createdAt: -1 });
 AuditLogSchema.index({ keyVersion: 1, createdAt: -1 });
 
-// Schema-level immutability enforcement
+// Schema-level immutability enforcement (Mongoose v9 Promise-based hooks)
 const immutableOperations = [
   'updateOne',
   'updateMany',
@@ -133,14 +133,13 @@ const immutableOperations = [
 ];
 
 for (const op of immutableOperations) {
-  AuditLogSchema.pre(op as any, function (this: any, next: (err?: Error) => void) {
-    next(new Error(`AuditLog records are immutable: ${op} is prohibited.`));
+  AuditLogSchema.pre(op as any, function (this: any) {
+    throw new Error(`AuditLog records are immutable: ${op} is prohibited.`);
   });
 }
 
-AuditLogSchema.pre('save', function (next: (err?: Error) => void) {
+AuditLogSchema.pre('save', function () {
   if (!this.isNew) {
-    return next(new Error('AuditLog records are immutable and cannot be updated.'));
+    throw new Error('AuditLog records are immutable and cannot be updated.');
   }
-  next();
 });
