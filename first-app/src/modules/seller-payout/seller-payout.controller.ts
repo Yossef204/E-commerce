@@ -9,6 +9,7 @@ import {
   Patch,
   Post,
   Query,
+  RawBodyRequest,
   Req,
   UseGuards,
   UsePipes,
@@ -16,6 +17,8 @@ import {
   UnauthorizedException,
   ForbiddenException,
 } from '@nestjs/common';
+import { Request } from 'express';
+import { Public } from '../../common/decorators/public.decorator';
 import {
   ApiBearerAuth,
   ApiOperation,
@@ -337,6 +340,7 @@ export class SellerPayoutController {
    * Public webhook endpoint for Paymob Payout asynchronous disbursement updates
    */
   @Post('payouts/callback')
+  @Public()
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Paymob Payout webhook callback',
@@ -345,7 +349,8 @@ export class SellerPayoutController {
   async payoutCallback(
     @Body() body: any,
     @Headers('x-paymob-signature') signature?: string,
+    @Req() req?: RawBodyRequest<Request>,
   ) {
-    return this.sellerPayoutService.handleProviderCallback(body, signature);
+    return this.sellerPayoutService.handleProviderCallback(body, signature, req?.rawBody);
   }
 }

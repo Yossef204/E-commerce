@@ -41,7 +41,10 @@ import { CreatePayoutMethodDto } from './dto/create-payout-method.dto';
 import { RequestSellerPayoutDto } from './dto/request-seller-payout.dto';
 import {
   PAYMOB_PAYOUT_AMOUNT_SUBUNIT_MULTIPLIER,
+  PayoutDisbursementResult,
+  PayoutUnknownReasonEnum,
 } from './interfaces/payout-provider.interface';
+import { sanitizeProviderErrorString } from './adapters/paymob-payout.adapter';
 import { runSafeTransaction } from '../../common/utils/transaction.util';
 import {
   assertConditionalTransition,
@@ -857,6 +860,160 @@ export class SellerPayoutService {
    * Process payout request (Super Admin Action: Approve / Reject / Disburse)
    * Enforces provider abstraction and exact-once reservation release
    */
+  private static readonly MAX_INQUIRY_ATTEMPTS = 12;
+  private static readonly INQUIRY_BACKOFF_MINUTES = [2, 5, 15, 30, 60];
+
+  private getConsistencyWindowMs(): number {
+    return Number(process.env.PAYOUT_NON_EXECUTION_CONSISTENCY_WINDOW_MS || 15 * 60 * 1000);
+  }
+
+  private getNextInquiryAt(attemptCount: number): Date {
+    const idx = Math.min(Math.max(0, attemptCount), SellerPayoutService.INQUIRY_BACKOFF_MINUTES.length - 1);
+    const mins = SellerPayoutService.INQUIRY_BACKOFF_MINUTES[idx];
+    return new Date(Date.now() + mins * 60 * 1000);
+  }
+
+  private sanitizeLastProviderStatus(raw?: string): string {
+    const normalized = (raw || '').toString().trim().toUpperCase();
+    return /^[A-Z0-9_]{1,40}$/.test(normalized) ? normalized : 'UNMAPPED_STATUS';
+  }
+
+  private buildConflictDetails(summary: string): string {
+    return sanitizeProviderErrorString(summary, 160);
+  }
+
+  private getPayoutUpdateTarget(): any {
+    return typeof this.payoutRequestRepo.model?.updateOne === 'function'
+      ? this.payoutRequestRepo.model
+      : (this.payoutRequestRepo as any);
+  }
+
+  private isLeaseOwnershipLostError(err: any): boolean {
+    return err instanceof ConflictException && err.message === 'Reconciliation lease ownership lost';
+  }
+
+  private isConsistencyWindowElapsed(payout: PayoutRequest): boolean {
+    const anchor = payout.disbursementAttemptedAt || payout.approvedAt;
+    if (!anchor) return false;
+    return Date.now() - new Date(anchor).getTime() >= this.getConsistencyWindowMs();
+  }
+
+  private async finalizeProcessingPayout(params: {
+    payout: PayoutRequest;
+    targetStatus: PayoutRequestStatusEnum.COMPLETED | PayoutRequestStatusEnum.FAILED;
+    providerTransactionId?: string;
+    failureReason?: string;
+    processedById?: Types.ObjectId;
+    lastProviderStatus?: string;
+    extraRef?: string;
+    reconciliationGeneration?: number;
+    fencingContext?: { generation: number; ownerToken: string };
+    shouldAbort?: () => boolean;
+  }): Promise<boolean> {
+    const {
+      payout,
+      targetStatus,
+      providerTransactionId,
+      failureReason,
+      processedById,
+      lastProviderStatus,
+      extraRef,
+      reconciliationGeneration,
+      fencingContext,
+      shouldAbort,
+    } = params;
+
+    let txTransitioned = false;
+    await runSafeTransaction(this.connection, async (session) => {
+      if (shouldAbort?.()) return;
+      if (fencingContext) {
+        await this.assertDurableLeaseOwnership(fencingContext, session);
+      }
+
+      const filter: Record<string, any> = {
+        _id: payout._id,
+        status: PayoutRequestStatusEnum.PROCESSING,
+      };
+      if (reconciliationGeneration !== undefined) {
+        filter.reconciliationGeneration = reconciliationGeneration;
+      }
+
+      const $set: Record<string, any> = {
+        status: targetStatus,
+        outcomeUnknown: false,
+        unknownReason: null,
+        processedAt: new Date(),
+      };
+      if (processedById) {
+        $set.processedById = processedById;
+      }
+      if (typeof providerTransactionId === 'string' && providerTransactionId.trim().length > 0) {
+        $set.providerTransactionId = providerTransactionId.trim();
+      }
+      if (lastProviderStatus) {
+        $set.lastProviderStatus = this.sanitizeLastProviderStatus(lastProviderStatus);
+      }
+      if (targetStatus === PayoutRequestStatusEnum.FAILED) {
+        $set.failureReason = sanitizeProviderErrorString(
+          failureReason || 'Provider reported terminal payout failure',
+          200,
+        );
+      }
+
+      const res = await conditionalTransition(
+        this.getPayoutUpdateTarget(),
+        filter,
+        { $set },
+        session,
+      );
+      if (!res.transitioned) {
+        return;
+      }
+
+      const ledgerTargetStatus =
+        targetStatus === PayoutRequestStatusEnum.COMPLETED
+          ? LedgerEntryStatusEnum.SETTLED
+          : LedgerEntryStatusEnum.CANCELLED;
+
+      const ledgerTransition = await this.ledgerRepo.transitionEscrowEntryStatus(
+        this.getPayoutReservationReferences(payout, extraRef),
+        LedgerMovementTypeEnum.PAYOUT_DEBIT,
+        LedgerEntryStatusEnum.HELD_ESCROW,
+        ledgerTargetStatus,
+        {},
+        session,
+        payout.sellingEntityId,
+      );
+      if (!ledgerTransition.transitioned) {
+        throw new ConflictException(
+          targetStatus === PayoutRequestStatusEnum.COMPLETED
+            ? 'HELD_ESCROW ledger entry not found for settlement'
+            : 'HELD_ESCROW ledger entry not found for cancellation',
+        );
+      }
+
+      txTransitioned = true;
+    }, this.logger);
+
+    return txTransitioned;
+  }
+
+  private async recordConflictMetadata(
+    payoutId: Types.ObjectId | string,
+    details: string,
+  ): Promise<void> {
+    await this.getPayoutUpdateTarget().updateOne(
+      { _id: payoutId },
+      {
+        $set: {
+          requiresManualReview: true,
+          conflictDetectedAt: new Date(),
+          conflictDetails: this.buildConflictDetails(details),
+        },
+      },
+    );
+  }
+
   async processPayout(
     payoutRequestId: string | Types.ObjectId,
     action: 'APPROVE' | 'REJECT',
@@ -864,6 +1021,8 @@ export class SellerPayoutService {
     actorId?: string,
   ): Promise<{
     success: boolean;
+    outcome?: 'COMPLETED' | 'FAILED' | 'PROCESSING' | 'PROCESSING_UNKNOWN' | 'REJECTED';
+    alreadyProcessed?: boolean;
     message: string;
     payoutRequest: PayoutRequest;
   }> {
@@ -936,6 +1095,7 @@ export class SellerPayoutService {
 
       return {
         success: true,
+        outcome: 'REJECTED',
         message: 'تم رفض طلب السحب وإلغاء حجز الرصيد وإعادته إلى محفظة البائع بنجاح',
         payoutRequest: updated,
       };
@@ -951,16 +1111,15 @@ export class SellerPayoutService {
           );
         }
         const clientRef = ref || `PAYOUT-${pId.toString()}`;
-        // Atomic PENDING -> PROCESSING transition with clientReferenceId persisted BEFORE calling provider
+        // Atomic PENDING -> PROCESSING transition with clientReferenceId & disbursementAttemptedAt persisted BEFORE calling provider
         await assertConditionalTransition(
-          typeof this.payoutRequestRepo.model?.updateOne === 'function'
-        ? this.payoutRequestRepo.model
-        : (this.payoutRequestRepo as any),
+          this.getPayoutUpdateTarget(),
           { _id: pId, status: PayoutRequestStatusEnum.PENDING },
           {
             $set: {
               status: PayoutRequestStatusEnum.PROCESSING,
               clientReferenceId: clientRef,
+              disbursementAttemptedAt: new Date(),
               approvedById: actorObjectId,
               approvedAt: new Date(),
               adminNotes: notes,
@@ -969,7 +1128,7 @@ export class SellerPayoutService {
           'طلب السحب قيد المعالجة أو تمت معالجته بالفعل',
         );
 
-        let disburseResult: any;
+        let disburseResult: PayoutDisbursementResult;
         try {
           disburseResult = await this.payoutProvider.disburse({
             payoutRequestId: payout._id.toString(),
@@ -981,115 +1140,186 @@ export class SellerPayoutService {
             clientReferenceId: clientRef,
           });
         } catch (err: any) {
+          const safeErrMsg = sanitizeProviderErrorString(err?.message || 'Disbursement timeout/error');
+          const isTimeout = err?.name === 'AbortError' || /timeout|ETIMEDOUT|aborted/i.test(safeErrMsg);
+          const unknownReason = isTimeout
+            ? PayoutUnknownReasonEnum.PROVIDER_TIMEOUT
+            : PayoutUnknownReasonEnum.PROVIDER_NETWORK_ERROR;
+
           this.logger.warn(
-            `[PayoutDisburse] Provider disburse threw/timed out for ${pId}; keeping PROCESSING for Inquiry: ${err?.message}`,
+            `[PayoutDisburse] Provider disburse threw/timed out for ${pId}; keeping PROCESSING + outcomeUnknown=true: ${safeErrMsg}`,
           );
-          return {
-            success: true,
-            message: 'تم بدء معالجة السحب وبانتظار التحقق من حالة التحويل عبر الاستعلام (Inquiry)',
-            payoutRequest: (await this.payoutRequestRepo.getOne({ _id: pId }))!,
-          };
-        }
 
-        if (disburseResult.status === 'COMPLETED') {
-          // Synchronous final success: Settle ledger entry and complete payout
-          await runSafeTransaction(this.connection, async (session) => {
-            await assertConditionalTransition(
-              typeof this.payoutRequestRepo.model?.updateOne === 'function'
-        ? this.payoutRequestRepo.model
-        : (this.payoutRequestRepo as any),
-              { _id: pId, status: PayoutRequestStatusEnum.PROCESSING },
-              {
-                $set: {
-                  status: PayoutRequestStatusEnum.COMPLETED,
-                  providerTransactionId: disburseResult.providerTransactionId,
-                  processedAt: new Date(),
-                  processedById: actorObjectId,
-                },
-              },
-              'طلب السحب لم يعد في حالة المعالجة',
-              session,
-            );
-
-            const ledgerTransition = await this.ledgerRepo.transitionEscrowEntryStatus(
-              this.getPayoutReservationReferences(payout, clientRef),
-              LedgerMovementTypeEnum.PAYOUT_DEBIT,
-              LedgerEntryStatusEnum.HELD_ESCROW,
-              LedgerEntryStatusEnum.SETTLED,
-              {},
-              session,
-              payout.sellingEntityId,
-            );
-            if (!ledgerTransition.transitioned) {
-              throw new ConflictException('لم يتم العثور على قيد الحجز المعلق لتسويته');
-            }
-          }, this.logger);
-
-          return {
-            success: true,
-            message: 'تمت الموافقة على طلب السحب وتنفيذ التحويل بنجاح',
-            payoutRequest: (await this.payoutRequestRepo.getOne({ _id: pId }))!,
-          };
-        } else if (disburseResult.status === 'FAILED') {
-          // Provider rejected/failed: Mark FAILED and release reservation
-          await runSafeTransaction(this.connection, async (session) => {
-            const options = session ? { session } : undefined;
-
-            await assertConditionalTransition(
-              typeof this.payoutRequestRepo.model?.updateOne === 'function'
-        ? this.payoutRequestRepo.model
-        : (this.payoutRequestRepo as any),
-              { _id: pId, status: PayoutRequestStatusEnum.PROCESSING },
-              {
-                $set: {
-                  status: PayoutRequestStatusEnum.FAILED,
-                  failureReason: disburseResult.errorMessage || 'Provider disbursement failed',
-                  processedAt: new Date(),
-                  processedById: actorObjectId,
-                },
-              },
-              'طلب السحب لم يعد في حالة المعالجة',
-              session,
-            );
-
-            const ledgerTransition = await this.ledgerRepo.transitionEscrowEntryStatus(
-              this.getPayoutReservationReferences(payout, clientRef),
-              LedgerMovementTypeEnum.PAYOUT_DEBIT,
-              LedgerEntryStatusEnum.HELD_ESCROW,
-              LedgerEntryStatusEnum.CANCELLED,
-              {},
-              session,
-              payout.sellingEntityId,
-            );
-            if (!ledgerTransition.transitioned) {
-              throw new ConflictException('لم يتم العثور على قيد الحجز المعلق لإلغائه');
-            }
-          }, this.logger);
-
-          return {
-            success: false,
-            message: `فشل التحويل عبر المزود: ${disburseResult.errorMessage}`,
-            payoutRequest: (await this.payoutRequestRepo.getOne({ _id: pId }))!,
-          };
-        } else {
-          // Asynchronous PROCESSING or unresolved provider result: keep PROCESSING for Inquiry/Callback
-          await conditionalTransition(
-            typeof this.payoutRequestRepo.model?.updateOne === 'function'
-        ? this.payoutRequestRepo.model
-        : (this.payoutRequestRepo as any),
+          const metaRes = await conditionalTransition(
+            this.getPayoutUpdateTarget(),
             { _id: pId, status: PayoutRequestStatusEnum.PROCESSING },
             {
               $set: {
-                providerTransactionId: disburseResult.providerTransactionId,
-                adminNotes: notes || 'جاري تنفيذ التحويل عبر المزود (بانتظار التأكيد النهائي)',
+                outcomeUnknown: true,
+                unknownReason,
+                nextInquiryAt: this.getNextInquiryAt(0),
               },
             },
           );
+          const latest = (await this.payoutRequestRepo.getOne({ _id: pId }))!;
+          if (!metaRes.transitioned && (latest.status === PayoutRequestStatusEnum.COMPLETED || latest.status === PayoutRequestStatusEnum.FAILED)) {
+            return {
+              success: latest.status === PayoutRequestStatusEnum.COMPLETED,
+              outcome: latest.status,
+              alreadyProcessed: true,
+              message: 'تمت معالجة طلب السحب مسبقاً عبر الإشعار أو التسوية',
+              payoutRequest: latest,
+            };
+          }
+          return {
+            success: false,
+            outcome: 'PROCESSING_UNKNOWN',
+            message: 'تعذر تأكيد نتيجة التحويل من المزود؛ تم إبقاء الطلب قيد التحقق مع الحفاظ على حجز الرصيد',
+            payoutRequest: latest,
+          };
+        }
+
+        const hasTerminalAuth =
+          this.payoutProvider.supportsAuthoritativeTerminalStatus?.() === true &&
+          this.payoutProvider.isAmountUnitConfirmed?.() === true;
+        const hasPreExecRejectAuth =
+          disburseResult.deterministicPreExecutionRejection === true &&
+          this.payoutProvider.supportsDeterministicPreExecutionRejection?.() === true;
+        const hasKnownPendingAuth = this.payoutProvider.supportsKnownPendingStatus?.() === true;
+
+        const isAuthorizedCompleted =
+          disburseResult.status === 'COMPLETED' &&
+          disburseResult.outcomeUnknown !== true &&
+          hasTerminalAuth;
+        const isAuthorizedFailed =
+          disburseResult.status === 'FAILED' &&
+          disburseResult.outcomeUnknown !== true &&
+          (hasTerminalAuth || hasPreExecRejectAuth);
+
+        const rawProviderStatus = this.sanitizeLastProviderStatus(
+          disburseResult.rawResponse?.status || disburseResult.rawResponse?.txn_status || disburseResult.status,
+        );
+
+        if (isAuthorizedCompleted) {
+          const transitioned = await this.finalizeProcessingPayout({
+            payout,
+            targetStatus: PayoutRequestStatusEnum.COMPLETED,
+            providerTransactionId: disburseResult.providerTransactionId,
+            processedById: actorObjectId,
+            lastProviderStatus: rawProviderStatus,
+            extraRef: clientRef,
+          });
+          const latest = (await this.payoutRequestRepo.getOne({ _id: pId }))!;
+          if (!transitioned) {
+            if (latest.status === PayoutRequestStatusEnum.COMPLETED) {
+              return {
+                success: true,
+                outcome: 'COMPLETED',
+                alreadyProcessed: true,
+                message: 'تمت الموافقة على طلب السحب وتنفيذ التحويل بنجاح',
+                payoutRequest: latest,
+              };
+            }
+            await this.recordConflictMetadata(
+              pId,
+              `PROCESS_CONFLICT: stored=${latest.status} disburse=COMPLETED`,
+            );
+            throw new ConflictException('تعارض في الحالة النهائية لطلب السحب أثناء التنفيذ المتزامن');
+          }
 
           return {
             success: true,
-            message: 'تمت الموافقة وإرسال أمر التحويل بنجاح (بانتظار إشعار البنك النهائي)',
-            payoutRequest: (await this.payoutRequestRepo.getOne({ _id: pId }))!,
+            outcome: 'COMPLETED',
+            message: 'تمت الموافقة على طلب السحب وتنفيذ التحويل بنجاح',
+            payoutRequest: latest,
+          };
+        } else if (isAuthorizedFailed) {
+          const transitioned = await this.finalizeProcessingPayout({
+            payout,
+            targetStatus: PayoutRequestStatusEnum.FAILED,
+            providerTransactionId: disburseResult.providerTransactionId,
+            failureReason: disburseResult.errorMessage || 'Provider disbursement failed',
+            processedById: actorObjectId,
+            lastProviderStatus: rawProviderStatus,
+            extraRef: clientRef,
+          });
+          const latest = (await this.payoutRequestRepo.getOne({ _id: pId }))!;
+          if (!transitioned) {
+            if (latest.status === PayoutRequestStatusEnum.FAILED) {
+              return {
+                success: false,
+                outcome: 'FAILED',
+                alreadyProcessed: true,
+                message: `فشل التحويل عبر المزود: ${sanitizeProviderErrorString(disburseResult.errorMessage || '')}`,
+                payoutRequest: latest,
+              };
+            }
+            await this.recordConflictMetadata(
+              pId,
+              `PROCESS_CONFLICT: stored=${latest.status} disburse=FAILED`,
+            );
+            throw new ConflictException('تعارض في الحالة النهائية لطلب السحب أثناء التنفيذ المتزامن');
+          }
+
+          return {
+            success: false,
+            outcome: 'FAILED',
+            message: `فشل التحويل عبر المزود: ${sanitizeProviderErrorString(disburseResult.errorMessage || '')}`,
+            payoutRequest: latest,
+          };
+        } else {
+          const isUnknown =
+            disburseResult.outcomeUnknown === true ||
+            disburseResult.status === 'COMPLETED' ||
+            disburseResult.status === 'FAILED' ||
+            !hasKnownPendingAuth;
+          const resolvedReason = isUnknown
+            ? disburseResult.unknownReason || PayoutUnknownReasonEnum.UNDOCUMENTED_PROVIDER_CONTRACT
+            : null;
+
+          const $set: Record<string, any> = {
+            outcomeUnknown: isUnknown,
+            unknownReason: resolvedReason,
+            lastProviderStatus: rawProviderStatus,
+            adminNotes:
+              notes ||
+              (isUnknown
+                ? 'نتيجة التحويل غير مؤكدة؛ بانتظار التحقق عبر الاستعلام'
+                : 'جاري تنفيذ التحويل عبر المزود (بانتظار التأكيد النهائي)'),
+          };
+          if (
+            typeof disburseResult.providerTransactionId === 'string' &&
+            disburseResult.providerTransactionId.trim().length > 0
+          ) {
+            $set.providerTransactionId = disburseResult.providerTransactionId.trim();
+          }
+          if (isUnknown) {
+            $set.nextInquiryAt = this.getNextInquiryAt(0);
+          }
+
+          const metaRes = await conditionalTransition(
+            this.getPayoutUpdateTarget(),
+            { _id: pId, status: PayoutRequestStatusEnum.PROCESSING },
+            { $set },
+          );
+          const latest = (await this.payoutRequestRepo.getOne({ _id: pId }))!;
+          if (!metaRes.transitioned && (latest.status === PayoutRequestStatusEnum.COMPLETED || latest.status === PayoutRequestStatusEnum.FAILED)) {
+            return {
+              success: latest.status === PayoutRequestStatusEnum.COMPLETED,
+              outcome: latest.status,
+              alreadyProcessed: true,
+              message: 'تمت معالجة طلب السحب مسبقاً عبر الإشعار أو التسوية',
+              payoutRequest: latest,
+            };
+          }
+
+          return {
+            success: !isUnknown,
+            outcome: isUnknown ? 'PROCESSING_UNKNOWN' : 'PROCESSING',
+            message: isUnknown
+              ? 'نتيجة التحويل غير مؤكدة؛ تم إبقاء الطلب قيد التحقق مع الحفاظ على حجز الرصيد'
+              : 'تمت الموافقة وإرسال أمر التحويل بنجاح (بانتظار إشعار البنك النهائي)',
+            payoutRequest: latest,
           };
         }
       } else {
@@ -1107,7 +1337,13 @@ export class SellerPayoutService {
     payload: any,
     signature?: string,
     rawBody?: string | Buffer,
-  ): Promise<{ success: boolean; message: string; duplicate?: boolean }> {
+  ): Promise<{
+    success: boolean;
+    received?: boolean;
+    message: string;
+    duplicate?: boolean;
+    outcome?: 'PROCESSING_UNKNOWN';
+  }> {
     if (!this.payoutProvider?.verifyCallbackSignature || !signature) {
       throw new ForbiddenException('Missing payout callback signature or verifier');
     }
@@ -1117,158 +1353,260 @@ export class SellerPayoutService {
     }
 
     const clientRef =
-      payload.client_reference_id ||
-      payload.clientReferenceId ||
-      payload.client_reference;
+      payload?.client_reference_id ||
+      payload?.clientReferenceId ||
+      payload?.client_reference;
     const providerTxId =
-      payload.id?.toString() ||
-      payload.transaction_id?.toString() ||
-      payload.providerTransactionId;
+      payload?.id?.toString() ||
+      payload?.transaction_id?.toString() ||
+      payload?.providerTransactionId;
 
-    const payout = await this.payoutRequestRepo.model.findOne({
-      $or: [
-        ...(clientRef ? [{ clientReferenceId: clientRef }] : []),
-        ...(providerTxId ? [{ providerTransactionId: providerTxId }] : []),
-      ],
-    });
+    const refOr: Record<string, any>[] = [];
+    if (typeof clientRef === 'string' && clientRef.trim().length > 0) {
+      refOr.push({ clientReferenceId: clientRef.trim() });
+    }
+    if (typeof providerTxId === 'string' && providerTxId.trim().length > 0) {
+      refOr.push({ providerTransactionId: providerTxId.trim() });
+    }
+    if (refOr.length === 0) {
+      throw new BadRequestException('Missing payout callback reference identifiers');
+    }
+
+    const payout = await this.payoutRequestRepo.model.findOne({ $or: refOr });
 
     if (!payout) {
-      this.logger.warn(`[PayoutCallback] No matching payout request found for ref: ${clientRef}`);
+      this.logger.warn('[PayoutCallback] No matching payout request found for callback references');
       return { success: false, message: 'Matching payout request not found' };
     }
 
-    // Full field matching (PAY-OUT-10)
-    if (payout.providerTransactionId && providerTxId && payout.providerTransactionId !== providerTxId) {
-      throw new ForbiddenException('Provider transaction ID mismatch');
+    if (
+      payout.providerTransactionId &&
+      providerTxId &&
+      payout.providerTransactionId !== providerTxId
+    ) {
+      await this.recordConflictMetadata(payout._id, 'PROVIDER_TX_MISMATCH');
+      throw new ConflictException('Provider transaction ID mismatch');
     }
     if (clientRef && payout.clientReferenceId && payout.clientReferenceId !== clientRef) {
-      throw new ForbiddenException('Client reference ID mismatch');
-    }
-    const rawAmount = payload.amount_cents !== undefined
-      ? Number(payload.amount_cents) / PAYMOB_PAYOUT_AMOUNT_SUBUNIT_MULTIPLIER
-      : payload.amount !== undefined
-        ? Number(payload.amount)
-        : undefined;
-    if (
-      rawAmount !== undefined &&
-      Math.round(rawAmount * PAYMOB_PAYOUT_AMOUNT_SUBUNIT_MULTIPLIER) !==
-        Math.round(payout.amount * PAYMOB_PAYOUT_AMOUNT_SUBUNIT_MULTIPLIER)
-    ) {
-      throw new BadRequestException('Payout callback amount mismatch');
-    }
-    if (payload.currency && String(payload.currency).toUpperCase() !== 'EGP') {
-      throw new BadRequestException('Payout callback currency mismatch');
+      await this.recordConflictMetadata(payout._id, 'CLIENT_REF_MISMATCH');
+      throw new ConflictException('Client reference ID mismatch');
     }
 
-    // Idempotency: Ignore duplicate callbacks for already finalized payouts
+    const rawStatus = (payload?.status || payload?.txn_response_code || '').toString().trim().toUpperCase();
+    const lastProviderStatus = this.sanitizeLastProviderStatus(rawStatus);
+
+    const isSuccessStatus = ['SUCCESS', 'SUCCESSFUL', 'PAID', 'SETTLED'].includes(rawStatus);
+    const isFailedStatus = ['FAILED', 'REJECTED', 'CANCELLED', 'DECLINED'].includes(rawStatus);
+
+    // (5) Already terminal COMPLETED / FAILED / REJECTED: duplicate vs conflict
     if (
       payout.status === PayoutRequestStatusEnum.COMPLETED ||
-      payout.status === PayoutRequestStatusEnum.REJECTED ||
-      payout.status === PayoutRequestStatusEnum.FAILED
+      payout.status === PayoutRequestStatusEnum.FAILED ||
+      payout.status === PayoutRequestStatusEnum.REJECTED
     ) {
-      return {
-        success: true,
-        message: 'Callback already processed for this payout request',
-        duplicate: true,
-      };
+      const incomingMatchesStored =
+        (payout.status === PayoutRequestStatusEnum.COMPLETED && isSuccessStatus && payload?.success !== false) ||
+        ((payout.status === PayoutRequestStatusEnum.FAILED || payout.status === PayoutRequestStatusEnum.REJECTED) &&
+          isFailedStatus &&
+          payload?.success !== true);
+
+      const incomingConflictsStored =
+        (payout.status === PayoutRequestStatusEnum.COMPLETED && isFailedStatus) ||
+        ((payout.status === PayoutRequestStatusEnum.FAILED || payout.status === PayoutRequestStatusEnum.REJECTED) &&
+          isSuccessStatus);
+
+      if (incomingConflictsStored) {
+        await this.recordConflictMetadata(
+          payout._id,
+          `TERMINAL_CONFLICT: stored=${payout.status} incoming=${lastProviderStatus}`,
+        );
+        throw new ConflictException('Conflicting terminal callback for finalized payout');
+      }
+
+      if (incomingMatchesStored || (!isSuccessStatus && !isFailedStatus)) {
+        return {
+          success: true,
+          received: true,
+          message: 'Callback already processed for this payout request',
+          duplicate: true,
+        };
+      }
+
+      await this.recordConflictMetadata(
+        payout._id,
+        `TERMINAL_CONFLICT: stored=${payout.status} incoming=${lastProviderStatus}`,
+      );
+      throw new ConflictException('Conflicting terminal callback for finalized payout');
     }
 
-    const rawStatus = (payload.status || payload.txn_response_code || '').toString().toUpperCase();
-    const isSuccess =
-      rawStatus === 'SUCCESS' ||
-      rawStatus === 'SUCCESSFUL' ||
-      rawStatus === 'PAID' ||
-      rawStatus === 'APPROVED' ||
-      payload.success === true;
+    // (6) Early callback while still PENDING
+    if (payout.status === PayoutRequestStatusEnum.PENDING) {
+      throw new ConflictException('Payout is still PENDING disbursement');
+    }
 
-    const isFinalFailed =
-      !isSuccess &&
-      (rawStatus === 'FAILED' ||
-        rawStatus === 'REJECTED' ||
-        rawStatus === 'CANCELLED' ||
-        rawStatus === 'ERROR' ||
-        rawStatus === 'DECLINED');
+    // (7) Joint Authority Gate BEFORE comparing amount units
+    const hasJointCallbackAuthority =
+      this.payoutProvider?.isAmountUnitConfirmed?.() === true &&
+      this.payoutProvider?.supportsAuthoritativeTerminalStatus?.() === true;
 
-    if (!isSuccess && !isFinalFailed) {
-      // Pending or unknown status: keep as PROCESSING, never auto-refund
-      this.logger.warn(
-        `[PayoutCallback] Unresolved/unknown status '${rawStatus}' for payout ${payout._id}; keeping PROCESSING`,
+    if (!hasJointCallbackAuthority) {
+      const $set: Record<string, any> = {
+        outcomeUnknown: true,
+        unknownReason: PayoutUnknownReasonEnum.UNDOCUMENTED_PROVIDER_CONTRACT,
+        lastProviderStatus,
+        nextInquiryAt: this.getNextInquiryAt(payout.inquiryAttemptCount ?? 0),
+      };
+      if (typeof providerTxId === 'string' && providerTxId.trim().length > 0) {
+        $set.providerTransactionId = providerTxId.trim();
+      }
+      await conditionalTransition(
+        this.getPayoutUpdateTarget(),
+        { _id: payout._id, status: PayoutRequestStatusEnum.PROCESSING },
+        { $set },
       );
       return {
         success: true,
-        message: `Callback status '${rawStatus || 'UNKNOWN'}' is unresolved; payout remains PROCESSING`,
+        received: true,
+        outcome: 'PROCESSING_UNKNOWN',
+        message: 'Provider amount-unit or terminal-status authority is unverified; payout remains PROCESSING',
       };
     }
 
-    const ref = payout.clientReferenceId || payout.gatewayReference;
+    // (8) Explicit amount / currency mismatch
+    const rawAmount =
+      payload?.amount_cents !== undefined
+        ? Number(payload.amount_cents) / PAYMOB_PAYOUT_AMOUNT_SUBUNIT_MULTIPLIER
+        : payload?.amount !== undefined
+          ? Number(payload.amount)
+          : undefined;
+    if (
+      rawAmount !== undefined &&
+      (!Number.isFinite(rawAmount) ||
+        Math.round(rawAmount * PAYMOB_PAYOUT_AMOUNT_SUBUNIT_MULTIPLIER) !==
+          Math.round(payout.amount * PAYMOB_PAYOUT_AMOUNT_SUBUNIT_MULTIPLIER))
+    ) {
+      await this.getPayoutUpdateTarget().updateOne(
+        { _id: payout._id, status: PayoutRequestStatusEnum.PROCESSING },
+        { $set: { requiresManualReview: true } },
+      );
+      throw new BadRequestException('Payout callback amount mismatch');
+    }
+    if (payload?.currency && String(payload.currency).toUpperCase() !== 'EGP') {
+      await this.getPayoutUpdateTarget().updateOne(
+        { _id: payout._id, status: PayoutRequestStatusEnum.PROCESSING },
+        { $set: { requiresManualReview: true } },
+      );
+      throw new BadRequestException('Payout callback currency mismatch');
+    }
 
-    await runSafeTransaction(this.connection, async (session) => {
-      const options = session ? { session } : undefined;
-
-      if (isSuccess) {
-        await assertConditionalTransition(
-          typeof this.payoutRequestRepo.model?.updateOne === 'function'
-        ? this.payoutRequestRepo.model
-        : (this.payoutRequestRepo as any),
-          { _id: payout._id, status: PayoutRequestStatusEnum.PROCESSING },
-          {
-            $set: {
-              status: PayoutRequestStatusEnum.COMPLETED,
-              providerTransactionId: providerTxId,
-              processedAt: new Date(),
-            },
+    // (9) Missing amount or currency on PROCESSING payout
+    if (rawAmount === undefined || !payload?.currency) {
+      await conditionalTransition(
+        this.getPayoutUpdateTarget(),
+        { _id: payout._id, status: PayoutRequestStatusEnum.PROCESSING },
+        {
+          $set: {
+            outcomeUnknown: true,
+            unknownReason: PayoutUnknownReasonEnum.MISSING_CALLBACK_AMOUNT_OR_CURRENCY,
+            requiresManualReview: true,
+            lastProviderStatus,
+            nextInquiryAt: this.getNextInquiryAt(payout.inquiryAttemptCount ?? 0),
           },
-          'Payout is no longer in PROCESSING state',
-          session,
-        );
+        },
+      );
+      return {
+        success: true,
+        received: true,
+        outcome: 'PROCESSING_UNKNOWN',
+        message: 'Callback missing amount or currency; payout remains PROCESSING',
+      };
+    }
 
-        const ledgerTransition = await this.ledgerRepo.transitionEscrowEntryStatus(
-          this.getPayoutReservationReferences(payout),
-          LedgerMovementTypeEnum.PAYOUT_DEBIT,
-          LedgerEntryStatusEnum.HELD_ESCROW,
-          LedgerEntryStatusEnum.SETTLED,
-          {},
-          session,
-          payout.sellingEntityId,
-        );
-        if (!ledgerTransition.transitioned) {
-          throw new ConflictException('HELD_ESCROW ledger entry not found for settlement');
-        }
-      } else {
-        await assertConditionalTransition(
-          typeof this.payoutRequestRepo.model?.updateOne === 'function'
-        ? this.payoutRequestRepo.model
-        : (this.payoutRequestRepo as any),
-          { _id: payout._id, status: PayoutRequestStatusEnum.PROCESSING },
-          {
-            $set: {
-              status: PayoutRequestStatusEnum.FAILED,
-              failureReason: payload.rejection_reason || payload.error_message || 'Provider callback reported failure',
-              processedAt: new Date(),
-            },
+    // (10) Contradictory payload.success vs status
+    const isContradictory =
+      (isSuccessStatus && payload?.success === false) ||
+      ((isFailedStatus || ['PENDING', 'PROCESSING'].includes(rawStatus)) && payload?.success === true);
+    if (isContradictory) {
+      await conditionalTransition(
+        this.getPayoutUpdateTarget(),
+        { _id: payout._id, status: PayoutRequestStatusEnum.PROCESSING },
+        {
+          $set: {
+            outcomeUnknown: true,
+            unknownReason: PayoutUnknownReasonEnum.CONTRADICTORY_CALLBACK_PAYLOAD,
+            requiresManualReview: true,
+            lastProviderStatus,
+            nextInquiryAt: this.getNextInquiryAt(payout.inquiryAttemptCount ?? 0),
           },
-          'Payout is no longer in PROCESSING state',
-          session,
-        );
+        },
+      );
+      return {
+        success: true,
+        received: true,
+        outcome: 'PROCESSING_UNKNOWN',
+        message: 'Callback payload contains contradictory status and success flag; payout remains PROCESSING',
+      };
+    }
 
-        const ledgerTransition = await this.ledgerRepo.transitionEscrowEntryStatus(
-          this.getPayoutReservationReferences(payout),
-          LedgerMovementTypeEnum.PAYOUT_DEBIT,
-          LedgerEntryStatusEnum.HELD_ESCROW,
-          LedgerEntryStatusEnum.CANCELLED,
-          {},
-          session,
-          payout.sellingEntityId,
-        );
-        if (!ledgerTransition.transitioned) {
-          throw new ConflictException('HELD_ESCROW ledger entry not found for cancellation');
-        }
+    // (11) Unverified / unrecognized status (APPROVED, ERROR, MYSTERY_STATE, etc.)
+    if (!isSuccessStatus && !isFailedStatus) {
+      this.logger.warn(
+        `[PayoutCallback] Unresolved/unknown status '${lastProviderStatus}' for payout ${payout._id}; keeping PROCESSING`,
+      );
+      await conditionalTransition(
+        this.getPayoutUpdateTarget(),
+        { _id: payout._id, status: PayoutRequestStatusEnum.PROCESSING },
+        {
+          $set: {
+            outcomeUnknown: true,
+            unknownReason: PayoutUnknownReasonEnum.UNVERIFIED_PROVIDER_STATUS,
+            lastProviderStatus,
+            nextInquiryAt: this.getNextInquiryAt(payout.inquiryAttemptCount ?? 0),
+          },
+        },
+      );
+      return {
+        success: true,
+        received: true,
+        outcome: 'PROCESSING_UNKNOWN',
+        message: `Callback status '${lastProviderStatus}' is unresolved; payout remains PROCESSING`,
+      };
+    }
+
+    // (12) Verified terminal COMPLETED / FAILED
+    const targetStatus = isSuccessStatus
+      ? PayoutRequestStatusEnum.COMPLETED
+      : PayoutRequestStatusEnum.FAILED;
+
+    const transitioned = await this.finalizeProcessingPayout({
+      payout,
+      targetStatus,
+      providerTransactionId: providerTxId,
+      failureReason: payload?.rejection_reason || payload?.error_message || 'Provider callback reported failure',
+      lastProviderStatus,
+    });
+
+    if (!transitioned) {
+      const latest = await this.payoutRequestRepo.getOne({ _id: payout._id });
+      if (latest?.status === targetStatus) {
+        return {
+          success: true,
+          received: true,
+          message: 'Callback already processed for this payout request',
+          duplicate: true,
+        };
       }
-    }, this.logger);
+      await this.recordConflictMetadata(
+        payout._id,
+        `TERMINAL_CONFLICT: stored=${latest?.status || 'UNKNOWN'} incoming=${targetStatus}`,
+      );
+      throw new ConflictException('Conflicting terminal callback for finalized payout');
+    }
 
     return {
       success: true,
-      message: `Callback processed successfully: Status updated to ${isSuccess ? 'COMPLETED' : 'FAILED'}`,
+      received: true,
+      message: `Callback processed successfully: Status updated to ${isSuccessStatus ? 'COMPLETED' : 'FAILED'}`,
     };
   }
 
@@ -1286,27 +1624,59 @@ export class SellerPayoutService {
     completed: number;
     failed: number;
     stillProcessing: number;
+    errors: number;
   }> {
     if (!this.payoutProvider?.inquire) {
-      return { checked: 0, completed: 0, failed: 0, stillProcessing: 0 };
+      return { checked: 0, completed: 0, failed: 0, stillProcessing: 0, errors: 0 };
     }
-    const cutoff = new Date(Date.now() - olderThanMinutes * 60 * 1000);
+    const now = new Date();
+    const cutoff = new Date(now.getTime() - olderThanMinutes * 60 * 1000);
     const stale = await this.payoutRequestRepo.model
       .find({
-        status: PayoutRequestStatusEnum.PROCESSING,
-        $or: [{ approvedAt: { $lte: cutoff } }, { updatedAt: { $lte: cutoff } }],
+        $and: [
+          { status: PayoutRequestStatusEnum.PROCESSING },
+          {
+            $or: [
+              { inquiryAttemptCount: { $lt: SellerPayoutService.MAX_INQUIRY_ATTEMPTS } },
+              { inquiryAttemptCount: null },
+            ],
+          },
+          {
+            $or: [
+              { nextInquiryAt: { $lte: now } },
+              {
+                $and: [
+                  { nextInquiryAt: null },
+                  {
+                    $or: [
+                      { approvedAt: { $lte: cutoff } },
+                      { disbursementAttemptedAt: { $lte: cutoff } },
+                      { updatedAt: { $lte: cutoff } },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
       })
+      .sort({ nextInquiryAt: 1, updatedAt: 1 })
       .limit(batchSize)
       .exec();
 
     let completed = 0;
     let failed = 0;
     let stillProcessing = 0;
+    let errors = 0;
 
     for (const payout of stale) {
       if (shouldAbort?.()) {
         this.logger.warn('[PayoutInquiry] Lease lost or aborted; stopping reconciliation batch.');
         break;
+      }
+
+      if (fencingContext) {
+        await this.assertDurableLeaseOwnership(fencingContext);
       }
 
       const ref = payout.clientReferenceId || payout.gatewayReference;
@@ -1326,112 +1696,182 @@ export class SellerPayoutService {
         continue;
       }
       const generation = claimed.reconciliationGeneration ?? 1;
+      const nextAttemptCount = (claimed.inquiryAttemptCount ?? 0) + 1;
+      const reachedMaxAttempts = nextAttemptCount >= SellerPayoutService.MAX_INQUIRY_ATTEMPTS;
 
-      let inquiry: any;
+      let inquiry: PayoutDisbursementResult | undefined;
+      let inquiryError: any;
       try {
         inquiry = await this.payoutProvider.inquire(
           payout.providerTransactionId || '',
           ref,
         );
       } catch (err: any) {
-        this.logger.warn(`[PayoutInquiry] Inquiry failed for ${payout._id}: ${err?.message}`);
-        stillProcessing++;
-        continue;
+        inquiryError = err;
+        this.logger.warn(
+          `[PayoutInquiry] Inquiry failed for ${payout._id}: ${sanitizeProviderErrorString(err?.message || '')}`,
+        );
       }
 
       if (shouldAbort?.()) {
         this.logger.warn('[PayoutInquiry] Lease lost after inquiry; skipping DB mutation.');
         break;
       }
+      if (fencingContext) {
+        await this.assertDurableLeaseOwnership(fencingContext);
+      }
 
-      if (inquiry?.status === 'COMPLETED') {
-        let txTransitioned = false;
-        await runSafeTransaction(this.connection, async (session) => {
-          if (shouldAbort?.()) return;
-          if (fencingContext) {
-            await this.assertDurableLeaseOwnership(fencingContext, session);
-          }
-          const res = await conditionalTransition(
-            this.payoutRequestRepo.model,
-            {
-              _id: payout._id,
-              status: PayoutRequestStatusEnum.PROCESSING,
-              reconciliationGeneration: generation,
-            },
-            {
-              $set: {
-                status: PayoutRequestStatusEnum.COMPLETED,
-                providerTransactionId: inquiry.providerTransactionId || payout.providerTransactionId,
-                processedAt: new Date(),
+      if (inquiryError) {
+        try {
+          const isTimeout = /timeout|ETIMEDOUT|aborted/i.test(inquiryError?.message || '');
+          await runSafeTransaction(this.connection, async (session) => {
+            if (fencingContext) {
+              await this.assertDurableLeaseOwnership(fencingContext, session);
+            }
+            await conditionalTransition(
+              this.getPayoutUpdateTarget(),
+              {
+                _id: payout._id,
+                status: PayoutRequestStatusEnum.PROCESSING,
+                reconciliationGeneration: generation,
               },
-            },
-            session,
-          );
-          if (!res.transitioned) return;
-          const ledgerTransition = await this.ledgerRepo.transitionEscrowEntryStatus(
-            this.getPayoutReservationReferences(payout, ref),
-            LedgerMovementTypeEnum.PAYOUT_DEBIT,
-            LedgerEntryStatusEnum.HELD_ESCROW,
-            LedgerEntryStatusEnum.SETTLED,
-            {},
-            session,
-            payout.sellingEntityId,
-          );
-          if (!ledgerTransition.transitioned) {
-            throw new ConflictException('HELD_ESCROW ledger entry not found for settlement');
-          }
-          txTransitioned = true;
-        }, this.logger);
-        if (txTransitioned) {
-          completed++;
+              {
+                $set: {
+                  lastInquiryAt: new Date(),
+                  nextInquiryAt: this.getNextInquiryAt(nextAttemptCount),
+                  inquiryAttemptCount: nextAttemptCount,
+                  outcomeUnknown: true,
+                  unknownReason: isTimeout
+                    ? PayoutUnknownReasonEnum.PROVIDER_TIMEOUT
+                    : PayoutUnknownReasonEnum.PROVIDER_NETWORK_ERROR,
+                  requiresManualReview: reachedMaxAttempts || Boolean(claimed.requiresManualReview),
+                },
+              },
+              session,
+            );
+          }, this.logger);
+          stillProcessing++;
+        } catch (err: any) {
+          if (this.isLeaseOwnershipLostError(err)) throw err;
+          errors++;
         }
-      } else if (inquiry?.status === 'FAILED') {
-        let txTransitioned = false;
-        await runSafeTransaction(this.connection, async (session) => {
-          if (shouldAbort?.()) return;
-          if (fencingContext) {
-            await this.assertDurableLeaseOwnership(fencingContext, session);
+        continue;
+      }
+
+      const hasTerminalAuth =
+        this.payoutProvider.supportsAuthoritativeTerminalStatus?.() === true &&
+        this.payoutProvider.isAmountUnitConfirmed?.() === true;
+      const hasNonExecAuth =
+        inquiry?.nonExecutionConfirmedByProvider === true &&
+        this.payoutProvider.supportsAuthoritativeNonExecutionCheck?.() === true &&
+        this.isConsistencyWindowElapsed(claimed);
+      const hasKnownPendingAuth = this.payoutProvider.supportsKnownPendingStatus?.() === true;
+
+      const isAuthorizedCompleted =
+        inquiry?.status === 'COMPLETED' &&
+        inquiry?.outcomeUnknown !== true &&
+        hasTerminalAuth;
+      const isAuthorizedFailed =
+        inquiry?.status === 'FAILED' &&
+        inquiry?.outcomeUnknown !== true &&
+        (hasNonExecAuth || (inquiry?.nonExecutionConfirmedByProvider !== true && hasTerminalAuth));
+
+      const lastProviderStatus = this.sanitizeLastProviderStatus(
+        inquiry?.rawResponse?.status || inquiry?.rawResponse?.txn_status || inquiry?.status,
+      );
+
+      if (isAuthorizedCompleted) {
+        try {
+          const txTransitioned = await this.finalizeProcessingPayout({
+            payout,
+            targetStatus: PayoutRequestStatusEnum.COMPLETED,
+            providerTransactionId: inquiry?.providerTransactionId || payout.providerTransactionId,
+            lastProviderStatus,
+            extraRef: ref,
+            reconciliationGeneration: generation,
+            fencingContext,
+            shouldAbort,
+          });
+          if (txTransitioned) {
+            completed++;
           }
-          const res = await conditionalTransition(
-            this.payoutRequestRepo.model,
-            {
-              _id: payout._id,
-              status: PayoutRequestStatusEnum.PROCESSING,
-              reconciliationGeneration: generation,
-            },
-            {
-              $set: {
-                status: PayoutRequestStatusEnum.FAILED,
-                failureReason: inquiry.errorMessage || 'Provider inquiry reported failure',
-                processedAt: new Date(),
-              },
-            },
-            session,
-          );
-          if (!res.transitioned) return;
-          const ledgerTransition = await this.ledgerRepo.transitionEscrowEntryStatus(
-            this.getPayoutReservationReferences(payout, ref),
-            LedgerMovementTypeEnum.PAYOUT_DEBIT,
-            LedgerEntryStatusEnum.HELD_ESCROW,
-            LedgerEntryStatusEnum.CANCELLED,
-            {},
-            session,
-            payout.sellingEntityId,
-          );
-          if (!ledgerTransition.transitioned) {
-            throw new ConflictException('HELD_ESCROW ledger entry not found for cancellation');
+        } catch (err: any) {
+          if (this.isLeaseOwnershipLostError(err)) throw err;
+          errors++;
+        }
+      } else if (isAuthorizedFailed) {
+        try {
+          const txTransitioned = await this.finalizeProcessingPayout({
+            payout,
+            targetStatus: PayoutRequestStatusEnum.FAILED,
+            providerTransactionId: inquiry?.providerTransactionId || payout.providerTransactionId,
+            failureReason: inquiry?.errorMessage || 'Provider inquiry reported failure',
+            lastProviderStatus,
+            extraRef: ref,
+            reconciliationGeneration: generation,
+            fencingContext,
+            shouldAbort,
+          });
+          if (txTransitioned) {
+            failed++;
           }
-          txTransitioned = true;
-        }, this.logger);
-        if (txTransitioned) {
-          failed++;
+        } catch (err: any) {
+          if (this.isLeaseOwnershipLostError(err)) throw err;
+          errors++;
         }
       } else {
-        stillProcessing++;
+        const isUnknown =
+          inquiry?.outcomeUnknown === true ||
+          inquiry?.status === 'COMPLETED' ||
+          inquiry?.status === 'FAILED' ||
+          !hasKnownPendingAuth;
+        const unknownReason = isUnknown
+          ? inquiry?.nonExecutionConfirmedByProvider === true
+            ? PayoutUnknownReasonEnum.TEMP_NOT_FOUND
+            : inquiry?.unknownReason || PayoutUnknownReasonEnum.UNDOCUMENTED_PROVIDER_CONTRACT
+          : null;
+
+        try {
+          const $set: Record<string, any> = {
+            lastInquiryAt: new Date(),
+            nextInquiryAt: this.getNextInquiryAt(nextAttemptCount),
+            inquiryAttemptCount: nextAttemptCount,
+            outcomeUnknown: isUnknown,
+            unknownReason,
+            lastProviderStatus,
+            requiresManualReview: reachedMaxAttempts || Boolean(claimed.requiresManualReview),
+          };
+          if (
+            typeof inquiry?.providerTransactionId === 'string' &&
+            inquiry.providerTransactionId.trim().length > 0
+          ) {
+            $set.providerTransactionId = inquiry.providerTransactionId.trim();
+          }
+
+          await runSafeTransaction(this.connection, async (session) => {
+            if (fencingContext) {
+              await this.assertDurableLeaseOwnership(fencingContext, session);
+            }
+            await conditionalTransition(
+              this.getPayoutUpdateTarget(),
+              {
+                _id: payout._id,
+                status: PayoutRequestStatusEnum.PROCESSING,
+                reconciliationGeneration: generation,
+              },
+              { $set },
+              session,
+            );
+          }, this.logger);
+          stillProcessing++;
+        } catch (err: any) {
+          if (this.isLeaseOwnershipLostError(err)) throw err;
+          errors++;
+        }
       }
     }
 
-    return { checked: stale.length, completed, failed, stillProcessing };
+    return { checked: stale.length, completed, failed, stillProcessing, errors };
   }
 
   private async assertDurableLeaseOwnership(
@@ -1439,6 +1879,7 @@ export class SellerPayoutService {
     session?: any,
   ): Promise<void> {
     if (!this.connection) return;
+    const now = new Date();
     const res = await this.connection
       .collection('reconciliation_leases')
       .updateOne(
@@ -1446,8 +1887,9 @@ export class SellerPayoutService {
           _id: 'payout-reconciliation' as any,
           generation: fencingContext.generation,
           ownerToken: fencingContext.ownerToken,
+          leaseExpiresAt: { $gt: now },
         },
-        { $set: { lastValidatedAt: new Date() } },
+        { $set: { lastValidatedAt: now } },
         session ? { session } : undefined,
       );
     if ((res?.matchedCount ?? 0) !== 1) {

@@ -48,6 +48,7 @@ export class SellerPayoutModule implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(SellerPayoutModule.name);
   private reconcileTimer?: NodeJS.Timeout;
   private isReconciling = false;
+  private isShuttingDown = false;
 
   constructor(
     private readonly sellerPayoutService: SellerPayoutService,
@@ -73,15 +74,16 @@ export class SellerPayoutModule implements OnModuleInit, OnModuleDestroy {
   }
 
   async runReconciliationOnce(): Promise<void> {
-    if (this.isReconciling) {
+    if (this.isReconciling || this.isShuttingDown) {
       return;
     }
     this.isReconciling = true;
 
     const lockKey = 'lock:payout:reconcile-stale';
     const ttlSeconds = Math.max(10, Number(process.env.PAYOUT_RECONCILIATION_LOCK_TTL_SECONDS || 120));
-    const configuredRenewMs = Number(process.env.PAYOUT_RECONCILIATION_RENEW_INTERVAL_MS || Math.floor((ttlSeconds * 1000) / 3));
-    const renewIntervalMs = Math.min(configuredRenewMs, Math.max(1000, ttlSeconds * 1000 - 1000));
+    const ttlMs = ttlSeconds * 1000;
+    const configuredRenewMs = Number(process.env.PAYOUT_RECONCILIATION_RENEW_INTERVAL_MS || Math.floor(ttlMs / 3));
+    const renewIntervalMs = Math.min(configuredRenewMs, Math.max(1000, ttlMs - 1000));
     const olderThanMinutes = Number(process.env.PAYOUT_RECONCILIATION_OLDER_THAN_MINUTES || 10);
     const batchSize = Number(process.env.PAYOUT_RECONCILIATION_BATCH_SIZE || 50);
 
@@ -102,14 +104,76 @@ export class SellerPayoutModule implements OnModuleInit, OnModuleDestroy {
           return;
         }
         ownerToken = lock.ownerToken;
+      }
 
+      let fencingContext: { generation: number; ownerToken: string } | undefined;
+      if (this.connection && ownerToken) {
+        const nowDate = new Date();
+        try {
+          const leaseDoc = await this.connection
+            .collection('reconciliation_leases')
+            .findOneAndUpdate(
+              {
+                _id: 'payout-reconciliation' as any,
+                $or: [
+                  { leaseExpiresAt: { $lte: nowDate } },
+                  { leaseExpiresAt: null },
+                  { ownerToken },
+                ],
+              },
+              {
+                $inc: { generation: 1 },
+                $set: {
+                  ownerToken,
+                  leaseExpiresAt: new Date(nowDate.getTime() + ttlMs),
+                  updatedAt: nowDate,
+                },
+              },
+              { upsert: true, returnDocument: 'after' },
+            );
+          const generation = (leaseDoc as any)?.generation ?? (leaseDoc as any)?.value?.generation ?? 1;
+          fencingContext = { generation, ownerToken };
+        } catch (err: any) {
+          if (err?.code === 11000) {
+            this.logger.warn('[PayoutReconcileJob] Durable Mongo lease held by another worker; skipping run.');
+            return;
+          }
+          throw err;
+        }
+      }
+
+      if (ownerToken && this.idempotencyService) {
         renewTimer = setInterval(async () => {
-          if (!ownerToken || !this.idempotencyService) return;
+          if (!ownerToken || !this.idempotencyService || this.isShuttingDown) return;
           try {
             const renewed = await this.idempotencyService.renewLock(lockKey, ownerToken, ttlSeconds);
             if (!renewed) {
               leaseLost = true;
-              this.logger.warn('[PayoutReconcileJob] Lease renewal returned false; aborting batch');
+              this.logger.warn('[PayoutReconcileJob] Redis lease renewal returned false; aborting batch');
+              return;
+            }
+            if (this.connection && fencingContext) {
+              const now = new Date();
+              const mongoRenew = await this.connection
+                .collection('reconciliation_leases')
+                .updateOne(
+                  {
+                    _id: 'payout-reconciliation' as any,
+                    ownerToken,
+                    generation: fencingContext.generation,
+                    leaseExpiresAt: { $gt: now },
+                  },
+                  {
+                    $set: {
+                      leaseExpiresAt: new Date(now.getTime() + ttlMs),
+                      updatedAt: now,
+                    },
+                  },
+                );
+              if ((mongoRenew?.matchedCount ?? 0) !== 1) {
+                leaseLost = true;
+                this.logger.warn('[PayoutReconcileJob] Durable Mongo lease renewal failed; aborting batch');
+              }
             }
           } catch {
             leaseLost = true;
@@ -118,23 +182,10 @@ export class SellerPayoutModule implements OnModuleInit, OnModuleDestroy {
         renewTimer.unref?.();
       }
 
-      let fencingContext: { generation: number; ownerToken: string } | undefined;
-      if (this.connection && ownerToken) {
-        const leaseDoc = await this.connection
-          .collection('reconciliation_leases')
-          .findOneAndUpdate(
-            { _id: 'payout-reconciliation' as any },
-            { $inc: { generation: 1 }, $set: { ownerToken, updatedAt: new Date() } },
-            { upsert: true, returnDocument: 'after' },
-          );
-        const generation = (leaseDoc as any)?.generation ?? (leaseDoc as any)?.value?.generation ?? 1;
-        fencingContext = { generation, ownerToken };
-      }
-
       await this.sellerPayoutService.reconcileStaleProcessingPayouts(
         olderThanMinutes,
         batchSize,
-        () => leaseLost,
+        () => leaseLost || this.isShuttingDown,
         fencingContext,
       );
     } catch (err: any) {
@@ -149,6 +200,7 @@ export class SellerPayoutModule implements OnModuleInit, OnModuleDestroy {
   }
 
   onModuleDestroy(): void {
+    this.isShuttingDown = true;
     if (this.reconcileTimer) {
       clearInterval(this.reconcileTimer);
     }

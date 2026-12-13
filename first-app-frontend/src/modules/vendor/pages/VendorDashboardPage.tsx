@@ -31,15 +31,20 @@ export const VendorDashboardPage: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [periodError, setPeriodError] = useState<string | null>(null);
+  const [retryCount, setRetryCount] = useState(0);
 
   useEffect(() => {
     activePeriodRef.current = period;
     const currentPeriod = period;
 
     const fetchData = async () => {
-      if (!entity?._id) return;
+      if (!entity?._id) {
+        setLoading(false);
+        return;
+      }
       try {
         setLoading(true);
+        setError(null);
         setPeriodError(null);
         const [overviewRes, metricsRes] = await Promise.allSettled([
           vendorApi.getCompanyDashboardOverview(entity._id, currentPeriod),
@@ -72,7 +77,7 @@ export const VendorDashboardPage: React.FC = () => {
     };
 
     fetchData();
-  }, [entity, period]);
+  }, [entity, period, retryCount]);
 
   if (loading && !overview && !dashboardData) {
     return (
@@ -185,9 +190,18 @@ export const VendorDashboardPage: React.FC = () => {
       </div>
 
       {(error || periodError) && (
-        <div className="bg-amber-50 border border-amber-200 text-amber-800 text-xs p-4 rounded-xl font-medium flex items-center gap-2">
-          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-          <span>{periodError || error}</span>
+        <div className="bg-amber-50 border border-amber-200 text-amber-800 text-xs p-4 rounded-xl font-medium flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>{periodError || error}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setRetryCount((c) => c + 1)}
+            className="px-3 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold transition-colors cursor-pointer shrink-0"
+          >
+            إعادة المحاولة
+          </button>
         </div>
       )}
 
@@ -226,7 +240,7 @@ export const VendorDashboardPage: React.FC = () => {
           </div>
           <div className="mt-4">
             <div className="text-2xl font-extrabold text-amber-600">{actionOrders.total}</div>
-            <div className="flex items-center gap-2 mt-2 text-[10px] text-slate-600 font-semibold">
+            <div className="flex flex-wrap items-center gap-2 mt-2 text-[10px] text-slate-600 font-semibold">
               <span className="bg-slate-100 px-1.5 py-0.5 rounded">معلق: {actionOrders.pending}</span>
               <span className="bg-purple-50 text-purple-700 px-1.5 py-0.5 rounded">مؤكد: {actionOrders.confirmed}</span>
               <span className="bg-amber-50 text-amber-700 px-1.5 py-0.5 rounded">تجهيز: {actionOrders.processing}</span>
@@ -282,7 +296,7 @@ export const VendorDashboardPage: React.FC = () => {
       {/* Alerts Row: Pending Approvals & Low Stock */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         {/* Pending Product Approvals */}
-        <div className="p-4 rounded-2xl bg-white border border-slate-200 shadow-sm flex items-center justify-between">
+        <div className="p-4 rounded-2xl bg-white border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <div className="p-3 bg-amber-50 text-amber-700 rounded-xl">
               <PackageCheck className="w-5 h-5" />
@@ -292,8 +306,8 @@ export const VendorDashboardPage: React.FC = () => {
               <div className="text-[11px] text-slate-500">يتم مراجعة المنتجات من قبل مسؤولي المنصة</div>
             </div>
           </div>
-          <div>
-            <span className={`px-3 py-1 rounded-full text-xs font-bold ${
+          <div className="shrink-0">
+            <span className={`whitespace-nowrap px-3 py-1 rounded-full text-xs font-bold ${
               pendingApprovals.pendingProductsCount > 0
                 ? 'bg-amber-100 text-amber-800'
                 : 'bg-emerald-50 text-emerald-700'
@@ -304,7 +318,7 @@ export const VendorDashboardPage: React.FC = () => {
         </div>
 
         {/* Low Stock Alerts */}
-        <div className="p-4 rounded-2xl bg-white border border-slate-200 shadow-sm flex items-center justify-between">
+        <div className="p-4 rounded-2xl bg-white border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <div className={`p-3 rounded-xl ${lowStock.hasAlert ? 'bg-rose-50 text-rose-600' : 'bg-emerald-50 text-emerald-600'}`}>
               <Boxes className="w-5 h-5" />
@@ -398,7 +412,7 @@ export const VendorDashboardPage: React.FC = () => {
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-right text-xs">
+            <table className="w-full text-right text-xs whitespace-nowrap">
               <thead className="bg-slate-50 text-slate-500 font-bold border-b border-slate-200">
                 <tr>
                   <th className="p-3">رقم الطلب Sub-Order</th>

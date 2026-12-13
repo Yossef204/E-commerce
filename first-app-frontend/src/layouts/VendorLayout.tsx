@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Outlet, NavLink, Link, useNavigate } from 'react-router-dom';
 import {
   LayoutDashboard,
@@ -31,40 +31,54 @@ export const VendorLayout: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
+  const menuButtonRef = useRef<HTMLButtonElement>(null);
 
-  useEffect(() => {
-    const fetchVendorEntity = async () => {
-      if (!user?.id) {
-        setLoading(false);
+  const fetchVendorEntity = useCallback(async () => {
+    if (!user?.id) {
+      setLoading(false);
+      return;
+    }
+    try {
+      setError(null);
+      setLoading(true);
+      const entityData = await vendorApi.getProfile(user.id);
+      if (!entityData) {
+        navigate('/vendor/onboarding', { replace: true });
         return;
       }
-      try {
-        setLoading(true);
-        const entityData = await vendorApi.getProfile(user.id);
-        if (!entityData) {
-          navigate('/vendor/onboarding', { replace: true });
-          return;
-        }
-        setEntity(entityData);
-        if (entityData._id && (!user.sellingEntityId || user.entityStatus !== entityData.status)) {
-          useAuthStore.getState().updateUser({
-            sellingEntityId: entityData._id,
-            entityStatus: entityData.status,
-          });
-        }
-      } catch (err: any) {
-        if (err.response?.status === 404) {
-          navigate('/vendor/onboarding', { replace: true });
-          return;
-        }
-        setError(err.response?.data?.message || 'لم يتم العثور على ملف تجاري مسجل لهذا الحساب');
-      } finally {
-        setLoading(false);
+      setEntity(entityData);
+      if (entityData._id && (!user.sellingEntityId || user.entityStatus !== entityData.status)) {
+        useAuthStore.getState().updateUser({
+          sellingEntityId: entityData._id,
+          entityStatus: entityData.status,
+        });
+      }
+    } catch (err: any) {
+      if (err.response?.status === 404) {
+        navigate('/vendor/onboarding', { replace: true });
+        return;
+      }
+      setError(err.response?.data?.message || 'لم يتم العثور على ملف تجاري مسجل لهذا الحساب');
+    } finally {
+      setLoading(false);
+    }
+  }, [user?.id, navigate]);
+
+  useEffect(() => {
+    fetchVendorEntity();
+  }, [fetchVendorEntity]);
+
+  useEffect(() => {
+    if (!isMobileSidebarOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsMobileSidebarOpen(false);
+        menuButtonRef.current?.focus();
       }
     };
-
-    fetchVendorEntity();
-  }, [user?.id, navigate]);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [isMobileSidebarOpen]);
 
   const handleLogout = () => {
     clearAuth();
@@ -104,6 +118,11 @@ export const VendorLayout: React.FC = () => {
             {/* Right Side: Logo & Entity Title */}
             <div className="flex items-center gap-4">
               <button
+                ref={menuButtonRef}
+                type="button"
+                aria-label={isMobileSidebarOpen ? 'إغلاق القائمة الجانبية' : 'فتح القائمة الجانبية'}
+                aria-expanded={isMobileSidebarOpen}
+                aria-controls="vendor-mobile-sidebar"
                 onClick={() => setIsMobileSidebarOpen(!isMobileSidebarOpen)}
                 className="lg:hidden p-2 text-slate-400 hover:text-white rounded-lg"
               >
@@ -179,7 +198,9 @@ export const VendorLayout: React.FC = () => {
       <div className="max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 flex-1 flex gap-6 relative">
         {/* Sidebar Navigation */}
         <aside
-          className={`fixed lg:static inset-y-0 right-0 z-40 w-64 bg-white border border-slate-200 rounded-2xl p-4 shadow-sm flex flex-col justify-between transition-transform duration-300 transform ${
+          id="vendor-mobile-sidebar"
+          aria-label="قائمة التحكم"
+          className={`fixed lg:static top-16 bottom-0 lg:inset-y-auto right-0 z-40 w-64 bg-white border border-slate-200 rounded-none lg:rounded-2xl p-4 shadow-sm flex flex-col justify-between overflow-y-auto lg:overflow-visible transition-transform duration-300 transform ${
             isMobileSidebarOpen ? 'translate-x-0' : 'translate-x-full lg:translate-x-0'
           }`}
         >
@@ -262,12 +283,22 @@ export const VendorLayout: React.FC = () => {
               <ShieldAlert className="w-12 h-12 text-rose-500 mx-auto mb-3" />
               <h3 className="text-lg font-bold text-slate-900 mb-1">تعذر الوصول إلى بوابة التاجر</h3>
               <p className="text-xs text-slate-500 mb-6">{error}</p>
-              <Link
-                to="/register"
-                className="inline-flex items-center gap-2 px-5 py-2.5 bg-blue-600 text-white text-xs font-bold rounded-xl hover:bg-blue-700 transition-colors shadow-md shadow-blue-500/20"
-              >
-                تسجيل كيان تجاري جديد
-              </Link>
+              <div className="flex flex-wrap items-center justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={fetchVendorEntity}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 bg-slate-900 text-white text-xs font-bold rounded-xl hover:bg-slate-800 transition-colors cursor-pointer"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                  إعادة المحاولة
+                </button>
+                <Link
+                  to="/register"
+                  className="inline-flex items-center gap-2 px-5 py-2.5 bg-blue-600 text-white text-xs font-bold rounded-xl hover:bg-blue-700 transition-colors shadow-md shadow-blue-500/20"
+                >
+                  تسجيل كيان تجاري جديد
+                </Link>
+              </div>
             </div>
           ) : (
             <Outlet context={{ entity }} />

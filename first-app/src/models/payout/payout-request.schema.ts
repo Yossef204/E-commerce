@@ -1,5 +1,6 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import mongoose, { Document, Types } from 'mongoose';
+import { PayoutUnknownReasonEnum } from '../../modules/seller-payout/interfaces/payout-provider.interface';
 
 export type TPayoutRequest = PayoutRequest & Document;
 
@@ -94,11 +95,46 @@ export class PayoutRequest {
 
   @Prop({ type: Number, default: 0 })
   reconciliationGeneration?: number;
+
+  @Prop({ type: Boolean, default: false })
+  outcomeUnknown?: boolean;
+
+  @Prop({
+    type: String,
+    enum: Object.values(PayoutUnknownReasonEnum),
+    default: null,
+  })
+  unknownReason?: PayoutUnknownReasonEnum | null;
+
+  @Prop({ type: Boolean, default: false })
+  requiresManualReview?: boolean;
+
+  @Prop({ type: Date, default: null })
+  disbursementAttemptedAt?: Date | null;
+
+  @Prop({ type: Date, default: null })
+  lastInquiryAt?: Date | null;
+
+  @Prop({ type: Date, default: null })
+  nextInquiryAt?: Date | null;
+
+  @Prop({ type: Number, default: 0 })
+  inquiryAttemptCount?: number;
+
+  @Prop({ type: String, default: null, maxlength: 40 })
+  lastProviderStatus?: string | null;
+
+  @Prop({ type: Date, default: null })
+  conflictDetectedAt?: Date | null;
+
+  @Prop({ type: String, default: null, maxlength: 160 })
+  conflictDetails?: string | null;
 }
 
 export const PayoutRequestSchema = SchemaFactory.createForClass(PayoutRequest);
 
 PayoutRequestSchema.index({ sellingEntityId: 1, status: 1, createdAt: -1 });
+PayoutRequestSchema.index({ status: 1, nextInquiryAt: 1, updatedAt: 1 });
 PayoutRequestSchema.index(
   { sellingEntityId: 1, idempotencyKey: 1 },
   {
