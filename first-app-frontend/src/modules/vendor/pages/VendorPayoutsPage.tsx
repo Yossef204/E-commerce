@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { useOutletContext } from 'react-router-dom';
 import {
   Wallet,
@@ -40,17 +40,33 @@ export const VendorPayoutsPage: React.FC = () => {
 
   // State: Tab & Loading
   const [activeTab, setActiveTab] = useState<'ledger' | 'payouts' | 'methods'>('ledger');
-  const [loading, setLoading] = useState(true);
+  const [loadingWallet, setLoadingWallet] = useState(false);
+  const [loadingMethods, setLoadingMethods] = useState(false);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const loading = loadingWallet || loadingMethods || loadingHistory;
   const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [walletError, setWalletError] = useState<string | null>(null);
+  const [methodsError, setMethodsError] = useState<string | null>(null);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [ledgerError, setLedgerError] = useState<string | null>(null);
 
-  // Financial Data State
-  const [balance, setBalance] = useState<WalletBalanceSummary>({
-    pendingBalance: 0,
-    availableBalance: 0,
-    withdrawnBalance: 0,
-    currency: 'EGP',
-  });
+  // Concurrency & Lifecycle Refs
+  const isMountedRef = useRef(true);
+  const activeEntityIdRef = useRef<string | undefined>(entity?._id);
+  const walletReqIdRef = useRef(0);
+  const methodsReqIdRef = useRef(0);
+  const historyReqIdRef = useRef(0);
+  const ledgerReqIdRef = useRef(0);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  // Financial Data State (null = unavailable/not loaded; never coerce failure to 0)
+  const [balance, setBalance] = useState<WalletBalanceSummary | null>(null);
   const [payoutMethods, setPayoutMethods] = useState<SellerPayoutMethod[]>([]);
   const [payoutHistory, setPayoutHistory] = useState<PayoutRequestItem[]>([]);
 
@@ -86,65 +102,184 @@ export const VendorPayoutsPage: React.FC = () => {
   const [submittingMethod, setSubmittingMethod] = useState(false);
   const [methodFormError, setMethodFormError] = useState<string | null>(null);
 
-  // Fetch full financial data
-  const fetchData = useCallback(
+  const getErrMsg = (err: unknown, fallback: string): string => {
+    const maybe = err as { response?: { data?: { message?: string } } };
+    return maybe?.response?.data?.message || fallback;
+  };
+
+  const isCurrentRequest = (
+    entityId: string | undefined,
+    reqRef: React.MutableRefObject<number>,
+    reqId: number
+  ): boolean =>
+    isMountedRef.current &&
+    activeEntityIdRef.current === entityId &&
+    reqRef.current === reqId;
+
+  // Independent Section Fetchers (3D10-02 + 3D10-03)
+  const fetchWalletBalance = useCallback(
     async (isBackground = false) => {
-      if (!entity?._id) return;
-      if (!isBackground) setLoading(true);
-      else setRefreshing(true);
-      setError(null);
+      const entityId = entity?._id;
+      if (!entityId) {
+        if (isMountedRef.current) setLoadingWallet(false);
+        return;
+      }
+      const reqId = ++walletReqIdRef.current;
+      if (!isBackground) setLoadingWallet(true);
+      setWalletError(null);
 
       try {
-        const [balRes, methodsRes, historyRes] = await Promise.all([
-          vendorApi.getWalletBalance(entity._id).catch(() => ({
-            pendingBalance: 0,
-            availableBalance: 0,
-            withdrawnBalance: 0,
-            currency: 'EGP',
-          })),
-          vendorApi.getPayoutMethods(entity._id).catch(() => []),
-          vendorApi.getPayoutHistory(entity._id).catch(() => []),
-        ]);
-
+        const balRes = await vendorApi.getWalletBalance(entityId);
+        if (!isCurrentRequest(entityId, walletReqIdRef, reqId)) return;
         setBalance(balRes);
-        setPayoutMethods(methodsRes);
-        setPayoutHistory(historyRes);
-
-        // Auto select default payout method in modal
-        const defMethod = methodsRes.find((m) => m.isDefault) || methodsRes[0];
-        if (defMethod) {
-          setSelectedMethodId(defMethod._id);
+      } catch (err: unknown) {
+        if (!isCurrentRequest(entityId, walletReqIdRef, reqId)) return;
+        if (!isBackground) {
+          setBalance(null);
         }
-      } catch (err: any) {
-        setError(err.response?.data?.message || 'فشل في تحميل بيانات المحفظة والسحب');
+        setWalletError(getErrMsg(err, 'تعذر جلب رصيد المحفظة، يُرجى إعادة المحاولة.'));
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (isCurrentRequest(entityId, walletReqIdRef, reqId)) {
+          setLoadingWallet(false);
+        }
       }
     },
     [entity?._id]
   );
 
+  const fetchPayoutMethods = useCallback(
+    async (isBackground = false) => {
+      const entityId = entity?._id;
+      if (!entityId) {
+        if (isMountedRef.current) setLoadingMethods(false);
+        return;
+      }
+      const reqId = ++methodsReqIdRef.current;
+      if (!isBackground) setLoadingMethods(true);
+      setMethodsError(null);
+
+      try {
+        const methodsRes = await vendorApi.getPayoutMethods(entityId);
+        if (!isCurrentRequest(entityId, methodsReqIdRef, reqId)) return;
+        setPayoutMethods(methodsRes);
+        const defMethod = methodsRes.find((m) => m.isDefault) || methodsRes[0];
+        if (defMethod) {
+          setSelectedMethodId(defMethod._id);
+        }
+      } catch (err: unknown) {
+        if (!isCurrentRequest(entityId, methodsReqIdRef, reqId)) return;
+        setMethodsError(getErrMsg(err, 'تعذر جلب وسائل السحب.'));
+      } finally {
+        if (isCurrentRequest(entityId, methodsReqIdRef, reqId)) {
+          setLoadingMethods(false);
+        }
+      }
+    },
+    [entity?._id]
+  );
+
+  const fetchPayoutHistory = useCallback(
+    async (isBackground = false) => {
+      const entityId = entity?._id;
+      if (!entityId) {
+        if (isMountedRef.current) setLoadingHistory(false);
+        return;
+      }
+      const reqId = ++historyReqIdRef.current;
+      if (!isBackground) setLoadingHistory(true);
+      setHistoryError(null);
+
+      try {
+        const historyRes = await vendorApi.getPayoutHistory(entityId);
+        if (!isCurrentRequest(entityId, historyReqIdRef, reqId)) return;
+        setPayoutHistory(historyRes);
+      } catch (err: unknown) {
+        if (!isCurrentRequest(entityId, historyReqIdRef, reqId)) return;
+        setHistoryError(getErrMsg(err, 'تعذر جلب سجل طلبات السحب.'));
+      } finally {
+        if (isCurrentRequest(entityId, historyReqIdRef, reqId)) {
+          setLoadingHistory(false);
+        }
+      }
+    },
+    [entity?._id]
+  );
+
+  const fetchData = useCallback(
+    async (isBackground = false) => {
+      if (!entity?._id) return;
+      if (isBackground) setRefreshing(true);
+      try {
+        await Promise.all([
+          fetchWalletBalance(isBackground),
+          fetchPayoutMethods(isBackground),
+          fetchPayoutHistory(isBackground),
+        ]);
+      } finally {
+        if (isMountedRef.current) {
+          setRefreshing(false);
+        }
+      }
+    },
+    [entity?._id, fetchWalletBalance, fetchPayoutMethods, fetchPayoutHistory]
+  );
+
   // Fetch ledger entries with pagination & filter
   const fetchLedger = useCallback(async () => {
-    if (!entity?._id) return;
+    const entityId = entity?._id;
+    if (!entityId) {
+      if (isMountedRef.current) setLoadingLedger(false);
+      return;
+    }
+    const reqId = ++ledgerReqIdRef.current;
     setLoadingLedger(true);
+    setLedgerError(null);
     try {
       const res = await vendorApi.getLedgerEntries({
-        sellingEntityId: entity._id,
+        sellingEntityId: entityId,
         page: ledgerPage,
         limit: 10,
         status: ledgerStatusFilter,
       });
+      if (!isCurrentRequest(entityId, ledgerReqIdRef, reqId)) return;
       setLedgerEntries(res.entries || []);
       setLedgerTotal(res.total || 0);
       setLedgerTotalPages(res.totalPages || 1);
-    } catch (err) {
-      console.error('Error fetching ledger entries:', err);
+    } catch (err: unknown) {
+      if (!isCurrentRequest(entityId, ledgerReqIdRef, reqId)) return;
+      setLedgerError(getErrMsg(err, 'تعذر جلب قيود دفتر الأستاذ.'));
     } finally {
-      setLoadingLedger(false);
+      if (isCurrentRequest(entityId, ledgerReqIdRef, reqId)) {
+        setLoadingLedger(false);
+      }
     }
   }, [entity?._id, ledgerPage, ledgerStatusFilter]);
+
+  // Entity switch: invalidate in-flight requests & clear previous entity data immediately
+  useEffect(() => {
+    activeEntityIdRef.current = entity?._id;
+    walletReqIdRef.current += 1;
+    methodsReqIdRef.current += 1;
+    historyReqIdRef.current += 1;
+    ledgerReqIdRef.current += 1;
+
+    setLoadingWallet(false);
+    setLoadingMethods(false);
+    setLoadingHistory(false);
+    setLoadingLedger(false);
+    setBalance(null);
+    setPayoutMethods([]);
+    setPayoutHistory([]);
+    setLedgerEntries([]);
+    setLedgerTotal(0);
+    setLedgerTotalPages(1);
+    setLedgerPage(1);
+    setWalletError(null);
+    setMethodsError(null);
+    setHistoryError(null);
+    setLedgerError(null);
+    setSelectedMethodId('');
+  }, [entity?._id]);
 
   useEffect(() => {
     fetchData();
@@ -163,6 +298,11 @@ export const VendorPayoutsPage: React.FC = () => {
     const amountNum = parseFloat(payoutAmount);
     if (isNaN(amountNum) || amountNum < 500) {
       setPayoutFormError('الحد الأدنى لطلب سحب الأرباح هو 500 ج.م');
+      return;
+    }
+
+    if (!balance || loadingWallet) {
+      setPayoutFormError('تعذر التحقق من الرصيد المتاح حالياً، يُرجى إعادة المحاولة.');
       return;
     }
 
@@ -404,7 +544,16 @@ export const VendorPayoutsPage: React.FC = () => {
     }
   };
 
-  if (loading) {
+  const isInitialLoading =
+    loading &&
+    !balance &&
+    payoutMethods.length === 0 &&
+    payoutHistory.length === 0 &&
+    !walletError &&
+    !methodsError &&
+    !historyError;
+
+  if (isInitialLoading) {
     return (
       <div className="flex flex-col items-center justify-center p-16 bg-white rounded-3xl border border-slate-200/80 shadow-sm text-center">
         <RefreshCw className="w-10 h-10 animate-spin text-blue-600 mb-4" />
@@ -415,7 +564,7 @@ export const VendorPayoutsPage: React.FC = () => {
   }
 
   return (
-    <div className="space-y-6" dir="rtl">
+    <div className="space-y-6 min-w-0 max-w-full overflow-x-hidden" dir="rtl">
       {/* Header Bar */}
       <div className="bg-white p-6 rounded-3xl border border-slate-200/80 shadow-sm flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
         <div>
@@ -445,7 +594,8 @@ export const VendorPayoutsPage: React.FC = () => {
           </button>
           <button
             onClick={() => setIsPayoutModalOpen(true)}
-            className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white font-bold px-5 py-2.5 rounded-xl shadow-md shadow-emerald-500/20 text-xs transition-all active:scale-[0.98]"
+            disabled={!balance || loadingWallet || balance.availableBalance <= 0}
+            className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold px-5 py-2.5 rounded-xl shadow-md shadow-emerald-500/20 text-xs transition-all active:scale-[0.98]"
           >
             <ArrowDownToLine className="w-4 h-4" />
             طلب سحب الأرباح
@@ -453,10 +603,55 @@ export const VendorPayoutsPage: React.FC = () => {
         </div>
       </div>
 
-      {error && (
-        <div className="p-4 bg-rose-50 border border-rose-200 rounded-2xl flex items-center gap-3 text-rose-700 text-xs font-semibold">
-          <AlertCircle className="w-5 h-5 flex-shrink-0" />
-          <span>{error}</span>
+      {(walletError || methodsError || historyError || ledgerError) && (
+        <div className="space-y-2">
+          {walletError && (
+            <div className="p-4 bg-rose-50 border border-rose-200 rounded-2xl flex items-center justify-between gap-3 text-rose-700 text-xs font-semibold">
+              <div className="flex items-center gap-3">
+                <AlertCircle className="w-5 h-5 flex-shrink-0" />
+                <span>{walletError}</span>
+              </div>
+              <button
+                onClick={() => fetchWalletBalance(false)}
+                className="px-3 py-1.5 bg-white border border-rose-200 hover:bg-rose-100 rounded-xl text-rose-700 font-bold text-xs transition-colors"
+              >
+                إعادة المحاولة
+              </button>
+            </div>
+          )}
+          {methodsError && (
+            <div className="p-3 bg-amber-50 border border-amber-200 rounded-2xl flex items-center justify-between gap-3 text-amber-800 text-xs font-semibold">
+              <span>{methodsError}</span>
+              <button
+                onClick={() => fetchPayoutMethods(false)}
+                className="px-3 py-1 bg-white border border-amber-200 hover:bg-amber-100 rounded-xl font-bold text-xs transition-colors"
+              >
+                إعادة المحاولة
+              </button>
+            </div>
+          )}
+          {historyError && (
+            <div className="p-3 bg-amber-50 border border-amber-200 rounded-2xl flex items-center justify-between gap-3 text-amber-800 text-xs font-semibold">
+              <span>{historyError}</span>
+              <button
+                onClick={() => fetchPayoutHistory(false)}
+                className="px-3 py-1 bg-white border border-amber-200 hover:bg-amber-100 rounded-xl font-bold text-xs transition-colors"
+              >
+                إعادة المحاولة
+              </button>
+            </div>
+          )}
+          {ledgerError && (
+            <div className="p-3 bg-amber-50 border border-amber-200 rounded-2xl flex items-center justify-between gap-3 text-amber-800 text-xs font-semibold">
+              <span>{ledgerError}</span>
+              <button
+                onClick={() => fetchLedger()}
+                className="px-3 py-1 bg-white border border-amber-200 hover:bg-amber-100 rounded-xl font-bold text-xs transition-colors"
+              >
+                إعادة المحاولة
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -477,7 +672,7 @@ export const VendorPayoutsPage: React.FC = () => {
           <div className="my-5">
             <div className="flex items-baseline gap-2">
               <span className="text-3xl font-black text-emerald-950 tracking-tight">
-                {balance.availableBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                {balance ? balance.availableBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '—'}
               </span>
               <span className="text-xs font-bold text-emerald-700">ج.م</span>
             </div>
@@ -488,7 +683,7 @@ export const VendorPayoutsPage: React.FC = () => {
 
           <button
             onClick={() => setIsPayoutModalOpen(true)}
-            disabled={balance.availableBalance <= 0}
+            disabled={!balance || loadingWallet || balance.availableBalance <= 0}
             className="w-full inline-flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold py-2 rounded-xl text-xs transition-colors shadow-sm"
           >
             <ArrowDownToLine className="w-3.5 h-3.5" />
@@ -511,7 +706,7 @@ export const VendorPayoutsPage: React.FC = () => {
           <div className="my-5">
             <div className="flex items-baseline gap-2">
               <span className="text-3xl font-black text-amber-950 tracking-tight">
-                {balance.pendingBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                {balance ? balance.pendingBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '—'}
               </span>
               <span className="text-xs font-bold text-amber-700">ج.م</span>
             </div>
@@ -542,7 +737,7 @@ export const VendorPayoutsPage: React.FC = () => {
           <div className="my-5">
             <div className="flex items-baseline gap-2">
               <span className="text-3xl font-black text-purple-950 tracking-tight">
-                {(balance.platformDues || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                {balance ? (balance.platformDues || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '—'}
               </span>
               <span className="text-xs font-bold text-purple-700">ج.م</span>
             </div>
@@ -554,8 +749,8 @@ export const VendorPayoutsPage: React.FC = () => {
 
           <div className="text-[11px] font-semibold text-slate-500 flex items-center justify-between pt-2 border-t border-purple-100">
             <span>حالة العمولات</span>
-            <span className={`font-bold ${(balance.platformDues || 0) > 0 ? 'text-amber-600' : 'text-emerald-600'}`}>
-              {(balance.platformDues || 0) > 0 ? 'مستحقة السداد/الخصم' : 'مسواة بالكامل'}
+            <span className={`font-bold ${(balance?.platformDues || 0) > 0 ? 'text-amber-600' : 'text-emerald-600'}`}>
+              {balance ? ((balance.platformDues || 0) > 0 ? 'مستحقة السداد/الخصم' : 'مسواة بالكامل') : 'غير متاح'}
             </span>
           </div>
         </div>
@@ -574,7 +769,7 @@ export const VendorPayoutsPage: React.FC = () => {
           <div className="my-5">
             <div className="flex items-baseline gap-2">
               <span className="text-3xl font-black text-blue-950 tracking-tight">
-                {balance.withdrawnBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                {balance ? balance.withdrawnBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '—'}
               </span>
               <span className="text-xs font-bold text-blue-700">ج.م</span>
             </div>
@@ -604,40 +799,43 @@ export const VendorPayoutsPage: React.FC = () => {
       </div>
 
       {/* Navigation Tabs */}
-      <div className="bg-white p-2 rounded-2xl border border-slate-200/80 shadow-sm flex items-center gap-2">
+      <div
+        data-testid="payouts-tabs"
+        className="bg-white p-2 rounded-2xl border border-slate-200/80 shadow-sm flex items-center gap-2 overflow-x-auto max-w-full min-w-0"
+      >
         <button
           onClick={() => setActiveTab('ledger')}
-          className={`flex items-center gap-2 px-5 py-2.5 rounded-xl font-bold text-xs transition-all ${
+          className={`shrink-0 whitespace-nowrap flex items-center gap-2 px-4 sm:px-5 py-2.5 rounded-xl font-bold text-xs transition-all ${
             activeTab === 'ledger'
               ? 'bg-blue-600 text-white shadow-md shadow-blue-500/20'
               : 'text-slate-600 hover:bg-slate-50'
           }`}
         >
-          <FileText className="w-4 h-4" />
+          <FileText className="w-4 h-4 shrink-0" />
           دفتر الأستاذ وسجل الحركات المالية
         </button>
 
         <button
           onClick={() => setActiveTab('payouts')}
-          className={`flex items-center gap-2 px-5 py-2.5 rounded-xl font-bold text-xs transition-all ${
+          className={`shrink-0 whitespace-nowrap flex items-center gap-2 px-4 sm:px-5 py-2.5 rounded-xl font-bold text-xs transition-all ${
             activeTab === 'payouts'
               ? 'bg-blue-600 text-white shadow-md shadow-blue-500/20'
               : 'text-slate-600 hover:bg-slate-50'
           }`}
         >
-          <Clock className="w-4 h-4" />
+          <Clock className="w-4 h-4 shrink-0" />
           سجل طلبات السحب ({payoutHistory.length})
         </button>
 
         <button
           onClick={() => setActiveTab('methods')}
-          className={`flex items-center gap-2 px-5 py-2.5 rounded-xl font-bold text-xs transition-all ${
+          className={`shrink-0 whitespace-nowrap flex items-center gap-2 px-4 sm:px-5 py-2.5 rounded-xl font-bold text-xs transition-all ${
             activeTab === 'methods'
               ? 'bg-blue-600 text-white shadow-md shadow-blue-500/20'
               : 'text-slate-600 hover:bg-slate-50'
           }`}
         >
-          <Settings className="w-4 h-4" />
+          <Settings className="w-4 h-4 shrink-0" />
           طرق ووسائل السحب ({payoutMethods.length})
         </button>
       </div>
@@ -657,8 +855,11 @@ export const VendorPayoutsPage: React.FC = () => {
             </div>
 
             {/* Filter buttons */}
-            <div className="flex items-center gap-1.5 bg-slate-50 p-1 rounded-xl border border-slate-200">
-              <span className="text-[10px] text-slate-400 font-bold px-2 flex items-center gap-1">
+            <div
+              data-testid="ledger-filter-bar"
+              className="flex flex-wrap items-center gap-1.5 bg-slate-50 p-1.5 rounded-xl border border-slate-200 w-full sm:w-auto"
+            >
+              <span className="text-[10px] text-slate-400 font-bold px-2 flex items-center gap-1 whitespace-nowrap">
                 <Filter className="w-3 h-3" /> تصفية:
               </span>
               {[
@@ -673,7 +874,7 @@ export const VendorPayoutsPage: React.FC = () => {
                     setLedgerStatusFilter(f.key);
                     setLedgerPage(1);
                   }}
-                  className={`text-[11px] font-bold px-3 py-1 rounded-lg transition-colors ${
+                  className={`whitespace-nowrap text-[11px] font-bold px-3 py-1 rounded-lg transition-colors ${
                     ledgerStatusFilter === f.key
                       ? 'bg-white text-blue-600 shadow-sm border border-slate-200/60'
                       : 'text-slate-600 hover:text-slate-900'
@@ -699,6 +900,7 @@ export const VendorPayoutsPage: React.FC = () => {
               </p>
             </div>
           ) : (
+            <>
             <div className="overflow-x-auto">
               <table className="w-full text-right text-xs">
                 <thead>
@@ -783,34 +985,34 @@ export const VendorPayoutsPage: React.FC = () => {
                   })}
                 </tbody>
               </table>
-
-              {/* Pagination Controls */}
-              {ledgerTotalPages > 1 && (
-                <div className="flex items-center justify-between pt-4 border-t border-slate-100">
-                  <span className="text-xs text-slate-400 font-semibold">
-                    عرض الصفحة {ledgerPage} من أصل {ledgerTotalPages} (إجمالي {ledgerTotal} قيد)
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <button
-                      onClick={() => setLedgerPage((p) => Math.max(1, p - 1))}
-                      disabled={ledgerPage === 1}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50 disabled:opacity-40"
-                    >
-                      <ChevronRight className="w-3.5 h-3.5" />
-                      السابق
-                    </button>
-                    <button
-                      onClick={() => setLedgerPage((p) => Math.min(ledgerTotalPages, p + 1))}
-                      disabled={ledgerPage === ledgerTotalPages}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50 disabled:opacity-40"
-                    >
-                      التالي
-                      <ChevronLeft className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              )}
             </div>
+            {/* Pagination Controls */}
+            {ledgerTotalPages > 1 && (
+              <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 pt-4 border-t border-slate-100">
+                <span className="text-xs text-slate-400 font-semibold">
+                  عرض الصفحة {ledgerPage} من أصل {ledgerTotalPages} (إجمالي {ledgerTotal} قيد)
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => setLedgerPage((p) => Math.max(1, p - 1))}
+                    disabled={ledgerPage === 1}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+                  >
+                    <ChevronRight className="w-3.5 h-3.5" />
+                    السابق
+                  </button>
+                  <button
+                    onClick={() => setLedgerPage((p) => Math.min(ledgerTotalPages, p + 1))}
+                    disabled={ledgerPage === ledgerTotalPages}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+                  >
+                    التالي
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+            </>
           )}
         </div>
       )}
@@ -818,7 +1020,7 @@ export const VendorPayoutsPage: React.FC = () => {
       {/* Tab 2: Payout Requests History */}
       {activeTab === 'payouts' && (
         <div className="bg-white rounded-3xl border border-slate-200/80 shadow-sm p-6 space-y-4">
-          <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+          <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 pb-3 border-b border-slate-100">
             <div>
               <h3 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
                 <Clock className="w-5 h-5 text-blue-600" />
@@ -830,7 +1032,8 @@ export const VendorPayoutsPage: React.FC = () => {
             </div>
             <button
               onClick={() => setIsPayoutModalOpen(true)}
-              className="inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold px-4 py-2 rounded-xl transition-colors shadow-sm"
+              disabled={!balance || loadingWallet || balance.availableBalance <= 0}
+              className="w-full sm:w-auto justify-center inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold px-4 py-2 rounded-xl transition-colors shadow-sm"
             >
               <Plus className="w-3.5 h-3.5" />
               طلب سحب جديد
@@ -932,7 +1135,7 @@ export const VendorPayoutsPage: React.FC = () => {
       {/* Tab 3: Payout Methods Settings */}
       {activeTab === 'methods' && (
         <div className="bg-white rounded-3xl border border-slate-200/80 shadow-sm p-6 space-y-6">
-          <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+          <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 pb-3 border-b border-slate-100">
             <div>
               <h3 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
                 <CreditCard className="w-5 h-5 text-blue-600" />
@@ -944,7 +1147,7 @@ export const VendorPayoutsPage: React.FC = () => {
             </div>
             <button
               onClick={() => setIsAddMethodModalOpen(true)}
-              className="inline-flex items-center gap-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold px-4 py-2 rounded-xl transition-colors shadow-sm"
+              className="w-full sm:w-auto justify-center inline-flex items-center gap-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold px-4 py-2 rounded-xl transition-colors shadow-sm"
             >
               <Plus className="w-3.5 h-3.5" />
               إضافة طريقة سحب جديدة
@@ -1010,9 +1213,9 @@ export const VendorPayoutsPage: React.FC = () => {
                           <span className="text-slate-400">البنك:</span>
                           <span className="font-bold text-slate-800">{pm.details.bankName}</span>
                         </div>
-                        <div className="flex justify-between">
-                          <span className="text-slate-400">رقم IBAN:</span>
-                          <span className="font-mono font-bold text-slate-700 text-[11px] dir-ltr text-right">
+                        <div className="flex justify-between gap-2">
+                          <span className="text-slate-400 shrink-0">رقم IBAN:</span>
+                          <span className="font-mono font-bold text-slate-700 text-[11px] dir-ltr text-right break-all min-w-0">
                             {pm.details.iban}
                           </span>
                         </div>
@@ -1027,9 +1230,9 @@ export const VendorPayoutsPage: React.FC = () => {
                     )}
 
                     {pm.type === 'INSTAPAY' && (
-                      <div className="flex justify-between">
-                        <span className="text-slate-400">عنوان إنستاباي:</span>
-                        <span className="font-mono font-bold text-purple-700 text-xs">
+                      <div className="flex justify-between gap-2">
+                        <span className="text-slate-400 shrink-0">عنوان إنستاباي:</span>
+                        <span className="font-mono font-bold text-purple-700 text-xs break-all min-w-0 text-right">
                           {pm.details.instaPayAddress}
                         </span>
                       </div>
@@ -1084,14 +1287,14 @@ export const VendorPayoutsPage: React.FC = () => {
                 <div className="flex items-center justify-between mb-1.5">
                   <label className="text-xs font-bold text-slate-700">المبلغ المطلوب سحبه (ج.م) *</label>
                   <span className="text-[11px] font-bold text-emerald-600">
-                    المتاح: {balance.availableBalance.toLocaleString()} ج.م
+                    المتاح: {balance ? balance.availableBalance.toLocaleString() : '—'} ج.م
                   </span>
                 </div>
                 <div className="relative">
                   <input
                     type="number"
                     min="500"
-                    max={balance.availableBalance}
+                    max={balance?.availableBalance ?? 0}
                     step="any"
                     required
                     value={payoutAmount}
@@ -1107,7 +1310,7 @@ export const VendorPayoutsPage: React.FC = () => {
                   <span>الحد الأدنى للسحب: 500 ج.م</span>
                   <button
                     type="button"
-                    onClick={() => setPayoutAmount(balance.availableBalance.toString())}
+                    onClick={() => balance && setPayoutAmount(balance.availableBalance.toString())}
                     className="text-emerald-600 font-bold hover:underline"
                   >
                     سحب كامل الرصيد المتاح
@@ -1194,7 +1397,7 @@ export const VendorPayoutsPage: React.FC = () => {
                 </button>
                 <button
                   type="submit"
-                  disabled={submittingPayout || payoutMethods.length === 0}
+                  disabled={submittingPayout || payoutMethods.length === 0 || !balance || loadingWallet || balance.availableBalance <= 0}
                   className="flex-1 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-md shadow-emerald-500/20 transition-all disabled:opacity-50 flex items-center justify-center gap-2"
                 >
                   {submittingPayout ? (
