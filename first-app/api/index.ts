@@ -14,6 +14,9 @@ async function bootstrapServer(): Promise<Express> {
   }
 
   const expressApp = express();
+  expressApp.get('/loaderio-6a82b9521d6ff8dbab0daf8526cab4da.txt', (_req, res) => {
+    res.type('text/plain').send('loaderio-6a82b9521d6ff8dbab0daf8526cab4da');
+  });
   const app = await NestFactory.create(AppModule, new ExpressAdapter(expressApp), {
     logger: ['log', 'error', 'warn'],
   });
